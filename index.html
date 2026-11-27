@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rust Skin Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#watchlist">Skip to watchlist</a>
+  <main>
+    <header class="top">
+      <div>
+        <p class="eyebrow">RUST / COMMUNITY MARKET</p>
+        <h1>Skin Dashboard</h1>
+      </div>
+      <div class="refresh-controls">
+        <button type="button" id="refresh" class="primary">Refresh prices</button>
+        <div class="refresh-options">
+          <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh every 10 min</button>
+          <button type="button" class="secondary" id="browser-alerts" aria-pressed="false">Browser alerts</button>
+        </div>
+      </div>
+    </header>
+    <p class="status" id="status" role="status">Loading your watchlist…</p>
+    <p class="watch-status" id="watch-status" role="status" hidden></p>
+    <section aria-label="Portfolio summary" class="summary">
+      <div><span>Open skins</span><strong id="holdings">—</strong></div>
+      <div><span>Open units</span><strong id="units">—</strong></div>
+      <div><span>Open entry cost · USD</span><strong id="cost">—</strong><small id="coverage"></small></div>
+    </section>
+    <p class="target-message" id="target-message" role="status" hidden></p>
+    <section class="panel" id="watchlist" aria-labelledby="watchlist-heading">
+      <header class="panel-heading"><h2 id="watchlist-heading">Watchlist</h2></header>
+      <div class="toolbar">
+        <button id="add-skin" type="button" class="primary">Add skin</button>
+        <div class="switch" role="group" aria-label="Portfolio view">
+          <button id="all" type="button" aria-pressed="true">All tracked</button>
+          <button id="open" type="button" aria-pressed="false">Open positions</button>
+        </div>
+        <label class="search">Search skins <input id="search" type="search" placeholder="Find a skin" autocomplete="off"></label>
+      </div>
+      <div class="scroll" tabindex="0" aria-label="Scrollable skin prices">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col" data-sort="name"><button type="button">Skin</button></th>
+              <th scope="col" data-sort="ask"><button type="button">Steam ask <small>Lowest sell · USD</small></button></th>
+              <th scope="col" data-sort="bid"><button type="button">Steam bid <small>Highest buy · USD</small></button></th>
+              <th scope="col" data-sort="dmarket"><button type="button">DMarket ask <small>USD</small></button></th>
+              <th scope="col" data-sort="target"><button type="button">DMarket target <small>Highest bid · USD</small></button></th>
+              <th scope="col" data-sort="usd"><button type="button">Entry / unit <small>USD</small></button></th>
+              <th scope="col" data-sort="open"><button type="button">Open qty</button></th>
+              <th scope="col" data-sort="targetSale"><button type="button">DMarket instant sell <small>Units filled · Gross USD</small></button></th>
+            </tr>
+          </thead>
+          <tbody id="prices"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <dialog id="skin-dialog" aria-labelledby="skin-dialog-title">
+    <h2 id="skin-dialog-title">Add skin</h2>
+    <p id="skin-form-error" class="form-error" role="alert" hidden></p>
+    <form id="skin-form" method="dialog">
+      <label for="skin-name">Steam Market item name</label>
+      <input id="skin-name" name="name" type="text" autocomplete="off" spellcheck="false"
+        required maxlength="200" aria-describedby="skin-name-help">
+      <small id="skin-name-help">Use the exact name from the Steam Community Market.</small>
+      <div class="skin-form-numbers">
+        <div>
+          <label for="skin-entry">Entry price per unit (USD) <small>Optional</small></label>
+          <input id="skin-entry" name="entryPrice" type="number" min="0" max="1000000" step="0.0001" inputmode="decimal">
+        </div>
+        <div>
+          <label for="skin-quantity">Quantity owned <small>Optional</small></label>
+          <input id="skin-quantity" name="quantity" type="number" min="0" max="1000000" step="1" inputmode="numeric">
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button id="start-remove-skin" type="button" class="remove-action" hidden>Remove skin</button>
+        <button id="cancel-skin" type="button" class="secondary">Cancel</button>
+        <button id="save-skin" type="submit" class="primary">Save skin</button>
+      </div>
+    </form>
+    <div id="remove-confirmation" aria-label="Confirm removal" hidden>
+      <p>Remove this skin from your watchlist?</p>
+      <div class="dialog-actions">
+        <button id="cancel-remove-skin" type="button" class="secondary">Keep skin</button>
+        <button id="remove-skin" type="button" class="remove-action">Remove skin</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

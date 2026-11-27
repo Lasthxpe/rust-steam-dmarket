@@ -1,0 +1,183 @@
+import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { openWatchlist, WatchlistError } from './watchlist.mjs';
+import { dmarketQuotes, steamQuote, steamUrl } from './markets.mjs';
+import { createTargetTracker } from './target-tracker.mjs';
+
+const args = process.argv.slice(2);
+const dataPath = resolve(process.env.RUST_WATCHLIST_PATH ?? join(homedir(), '.rust-skin-dashboard', 'watchlist.json'));
+const watchlist = await openWatchlist(dataPath);
+const port = Number(process.env.RUST_DASHBOARD_PORT ?? 4180);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Choose a valid RUST_DASHBOARD_PORT.');
+const host = '127.0.0.1';
+const origin = `http://${host}:${port}`;
+const assets = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/highlight-watch.mjs', ['highlight-watch.mjs', 'text/javascript; charset=utf-8']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+]);
+const steam = new Map();
+const dmarket = new Map();
+const steamErrors = new Map();
+const targets = createTargetTracker();
+let active = null;
+let startedAt = null;
+let lastRefreshScope = null;
+let dmarketError = '';
+let steamLimitUntil = 0;
+
+function marketError(error, fallback) {
+  return error.name === 'Error' && 'status' in error ? error.message : fallback;
+}
+
+async function refreshDmarket(names) {
+  dmarketError = '';
+  try {
+    const quotes = await dmarketQuotes(names);
+    const at = new Date().toISOString();
+    for (const [name, quote] of quotes) dmarket.set(name, { ...quote, currency: 'USD', at });
+  } catch (error) {
+    dmarketError = marketError(error, 'DMarket returned an unreadable response.');
+  }
+}
+
+async function refreshSteam(names) {
+  const queue = names.toSorted((left, right) =>
+    (steam.get(left)?.at ?? '').localeCompare(steam.get(right)?.at ?? ''));
+  for (const [index, name] of queue.entries()) {
+    if (Date.now() < steamLimitUntil) {
+      markSteamLimited(queue.slice(index));
+      break;
+    }
+    try {
+      steam.set(name, await steamQuote(name));
+      steamErrors.delete(name);
+    } catch (error) {
+      if (error.status === 429) {
+        steamLimitUntil = Date.now() + 5 * 60_000;
+        markSteamLimited(queue.slice(index));
+        break;
+      }
+      steamErrors.set(name, marketError(error, 'Steam returned an unreadable response.'));
+    }
+    active.completed += 1;
+  }
+}
+
+function markSteamLimited(names) {
+  for (const name of names) steamErrors.set(name, 'Steam rate limited this refresh.');
+}
+
+async function refresh(scope) {
+  if (active) return;
+  startedAt = new Date().toISOString();
+  lastRefreshScope = scope;
+  active = { total: 0, completed: 0 };
+  try {
+    const rows = watchlist.items();
+    const names = rows.filter(row => scope === 'all' || row.open > 0).map(row => row.name);
+    active.total = names.length;
+    if (names.length) await Promise.all([refreshDmarket(names), refreshSteam(names), targets.refresh(rows)]);
+  } finally {
+    active = null;
+  }
+}
+
+function snapshot() {
+  return {
+    rows: watchlist.items().map(row => ({ ...row, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
+      dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
+      target: targets.quote(row) })),
+    dmarketError, steamRateLimited: Date.now() < steamLimitUntil,
+    startedAt, lastRefreshScope, active, targets: targets.status(),
+  };
+}
+
+function json(response, status, result) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(result));
+}
+
+async function readJson(request) {
+  if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
+    throw new WatchlistError('Use a JSON request body.', 415);
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size <= 4096) chunks.push(chunk);
+  }
+  if (size > 4096) throw new WatchlistError('Watchlist request is too large.', 413);
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new WatchlistError('Could not read the watchlist request.', 400);
+  }
+}
+
+async function updateWatchlist(request, response, id) {
+  if (request.headers.origin !== origin) return json(response, 403, { error: 'Edit the watchlist from the dashboard page.' });
+  try {
+    if (request.method === 'DELETE') {
+      await watchlist.remove(id);
+      response.writeHead(204).end();
+      return;
+    }
+    const input = await readJson(request);
+    const item = id ? await watchlist.update(id, input) : await watchlist.add(input);
+    return json(response, id ? 200 : 201, item);
+  } catch (error) {
+    if (error instanceof WatchlistError) return json(response, error.status, { error: error.message });
+    return json(response, 500, { error: 'Could not save the local watchlist.' });
+  }
+}
+
+const server = createServer(async (request, response) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  if (request.headers.host !== `${host}:${port}`) return json(response, 403, { error: 'Open the printed dashboard address.' });
+  if (request.method === 'GET' && request.url === '/api/dashboard') return json(response, 200, snapshot());
+  if (request.method === 'POST' && request.url === '/api/watchlist') return updateWatchlist(request, response, null);
+  const watchlistId = request.url?.match(/^\/api\/watchlist\/([\da-f-]{36})$/)?.[1];
+  if (watchlistId && ['PATCH', 'DELETE'].includes(request.method)) return updateWatchlist(request, response, watchlistId);
+  const refreshScope = request.url?.match(/^\/api\/refresh\?scope=(open|all)$/)?.[1];
+  if (request.method === 'POST' && refreshScope) {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Refresh from the dashboard page.' });
+    if (active) return json(response, 409, { error: 'A refresh is already running.' });
+    void refresh(refreshScope).catch(error => { console.error('Refresh failed:', error.message); });
+    return json(response, 202, snapshot());
+  }
+  const asset = assets.get(request.url);
+  if (request.method !== 'GET' || !asset) return json(response, 404, { error: 'Page not found.' });
+  try {
+    const content = await readFile(new URL(asset[0], import.meta.url));
+    response.writeHead(200, { 'Content-Type': asset[1] });
+    response.end(content);
+  } catch {
+    json(response, 500, { error: 'Dashboard file could not be read.' });
+  }
+});
+server.on('error', error => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`Port ${port} is already in use. If the dashboard is running, open ${origin}.`);
+    console.error('To start on a different port, set RUST_DASHBOARD_PORT to an available port.');
+  } else {
+    console.error(`Could not start the dashboard at ${origin}: ${error.message}`);
+  }
+  process.exitCode = 1;
+});
+
+server.listen(port, host, () => {
+  console.log(`Rust Skin Dashboard is ready at ${origin}`);
+  if (args.includes('--open')) {
+    execFile('rundll32.exe', ['url.dll,FileProtocolHandler', origin], { windowsHide: true });
+  }
+  void refresh('all').catch(error => { console.error('Refresh failed:', error.message); });
+});

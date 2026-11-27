@@ -1,0 +1,158 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { steamCurrency, usdRate } from './currency.mjs';
+
+const STEAM_APP = 252490;
+const DMARKET_PATH = '/marketplace-api/v1/aggregated-prices';
+const TARGET_DEPTH_URL = 'https://api.dmarket.com/order-book/v1/market-depth';
+const STEAM_REQUEST_INTERVAL_MS = 4100;
+let nextSteamRequestAt = 0;
+
+export const steamUrl = name => `https://steamcommunity.com/market/listings/${STEAM_APP}/${encodeURIComponent(name)}`;
+
+export class MarketError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function marketFetch(url, label, options = {}) {
+  const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(12_000) }).catch(() => {
+    throw new MarketError(`${label} could not be reached.`);
+  });
+  if ([401, 403].includes(response.status) && label === 'DMarket') {
+    throw new MarketError('DMarket denied access to its public price feed.', response.status);
+  }
+  if (response.status === 429) throw new MarketError(`${label} is rate limiting. Wait a few minutes before refreshing.`, 429);
+  if (!response.ok) throw new MarketError(`${label} returned HTTP ${response.status}.`, response.status);
+  return response;
+}
+
+function cents(value) {
+  if (typeof value !== 'number' && !/^\d+$/.test(value ?? '')) return null;
+  const int = Number(value);
+  return Number.isSafeInteger(int) && int > 0 ? int / 100 : null;
+}
+
+export function parseSteam(payload, now = new Date()) {
+  const result = payload?.data;
+  if (result?.success === false) return { ask: null, bid: null, currency: 'USD', at: now.toISOString() };
+  const book = result?.data;
+  if (result?.success !== true || !Number.isSafeInteger(book?.cSellOrders) || book.cSellOrders < 0 ||
+      !Number.isSafeInteger(book?.cBuyOrders) || book.cBuyOrders < 0) {
+    throw new MarketError('Steam returned an unrecognized order book.');
+  }
+  const ask = book.cSellOrders > 0 ? cents(book.amtMinSellOrder) : null;
+  const bid = book.cBuyOrders > 0 ? cents(book.amtMaxBuyOrder) : null;
+  if ((book.cSellOrders > 0 && ask === null) || (book.cBuyOrders > 0 && bid === null)) {
+    throw new MarketError('Steam returned an unrecognized order price.');
+  }
+  const currency = steamCurrency(book.eCurrency);
+  if (!currency && (ask !== null || bid !== null)) {
+    throw new MarketError('Steam returned an unrecognized quote currency.');
+  }
+  return { ask, bid, currency, at: now.toISOString() };
+}
+
+export async function steamQuote(name) {
+  const url = new URL('https://steamcommunity.com/market/orderbook');
+  url.search = new URLSearchParams({ q: 'Load', qp: JSON.stringify([STEAM_APP, name]) });
+  // Reserve each request at dispatch, including the first one in a later refresh.
+  while (performance.now() < nextSteamRequestAt) {
+    await delay(Math.ceil(nextSteamRequestAt - performance.now()));
+  }
+  nextSteamRequestAt = performance.now() + STEAM_REQUEST_INTERVAL_MS;
+  const response = await marketFetch(url, 'Steam', {
+    headers: { 'x-valve-request-type': 'queryAction' },
+  });
+  const quote = parseSteam(await response.json());
+  if (quote.ask === null && quote.bid === null) return { ...quote, currency: 'USD' };
+  const { rate, date } = await usdRate(quote.currency).catch(() => {
+    throw new MarketError(`The ${quote.currency} to USD conversion is unavailable.`);
+  });
+  return {
+    ...quote, ask: quote.ask === null ? null : quote.ask / rate, bid: quote.bid === null ? null : quote.bid / rate,
+    currency: 'USD', sourceCurrency: quote.currency, fxDate: date,
+  };
+}
+
+export async function dmarketQuotes(names) {
+  const results = new Map(names.map(name => [name, { ask: null, bid: null }]));
+  for (let from = 0; from < names.length; from += 50) {
+    const titles = names.slice(from, from + 50);
+    const requested = new Set(titles);
+    let cursor = '';
+    const seen = new Set();
+    do {
+      const body = JSON.stringify({ filter: { game: 'rust', titles }, limit: '50', ...(cursor && { cursor }) });
+      const response = await marketFetch(`https://api.dmarket.com${DMARKET_PATH}`, 'DMarket', {
+        method: 'POST', body,
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await response.json();
+      if (!Array.isArray(data.aggregatedPrices)) {
+        throw new MarketError('DMarket returned an unrecognized price response.');
+      }
+      for (const row of data.aggregatedPrices) {
+        if (!requested.has(row.title)) continue;
+        results.set(row.title, { ask: dmarketPrice(row.offerBestPrice), bid: dmarketPrice(row.orderBestPrice) });
+      }
+      cursor = data.nextCursor;
+      if (cursor != null && typeof cursor !== 'string') {
+        throw new MarketError('DMarket returned an invalid page cursor.');
+      }
+      if (cursor && seen.has(cursor)) throw new MarketError('DMarket repeated a page of results.');
+      seen.add(cursor);
+    } while (cursor);
+  }
+  return results;
+}
+
+function dmarketPrice(money) {
+  if (money == null) return null;
+  const amount = nonnegativeInteger(money.Amount);
+  if (amount === null) throw new MarketError('DMarket returned an invalid price.');
+  if (amount === 0) return null;
+  if (money.Currency !== 'USD') throw new MarketError('DMarket returned a price in an unexpected currency.');
+  return amount / 100;
+}
+
+function nonnegativeInteger(value) {
+  if (!/^\d+$/.test(value ?? '')) return null;
+  const result = Number(value);
+  return Number.isSafeInteger(result) ? result : null;
+}
+
+export function parseDmarketTargets(payload) {
+  const updatedAt = Date.parse(payload?.UpdatedAt);
+  if (!Array.isArray(payload?.orders) || !Number.isFinite(updatedAt)) {
+    throw new MarketError('DMarket returned an unreadable target ladder.');
+  }
+  const levels = new Map();
+  let bestPriceCents = null;
+  for (const order of payload.orders) {
+    const priceCents = nonnegativeInteger(order?.price);
+    const quantity = nonnegativeInteger(order?.amount);
+    const advanced = nonnegativeInteger(order?.advancedAmount);
+    if (!priceCents || quantity === null || advanced === null || advanced > quantity || !Array.isArray(order.attributes)) {
+      throw new MarketError('DMarket returned an invalid target level.');
+    }
+    if (quantity > 0) bestPriceCents = Math.max(bestPriceCents ?? 0, priceCents);
+    // Watchlist entries identify skins by title only, so count unrestricted demand.
+    if (quantity === advanced) continue;
+    const total = (levels.get(priceCents) ?? 0) + quantity - advanced;
+    if (!Number.isSafeInteger(total)) throw new MarketError('DMarket returned an invalid target quantity.');
+    levels.set(priceCents, total);
+  }
+  const bids = Array.from(levels, ([priceCents, quantity]) => ({ priceCents, quantity }))
+    .sort((left, right) => right.priceCents - left.priceCents);
+  return { levels: bids, bid: bestPriceCents === null ? null : bestPriceCents / 100,
+    at: new Date(updatedAt).toISOString() };
+}
+
+export async function dmarketTargets(name) {
+  const url = new URL(TARGET_DEPTH_URL);
+  url.search = new URLSearchParams({ title: name, gameId: 'rust' });
+  const response = await marketFetch(url, 'DMarket targets');
+  return parseDmarketTargets(await response.json());
+}
