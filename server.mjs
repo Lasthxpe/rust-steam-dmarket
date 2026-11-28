@@ -30,6 +30,7 @@ const dmarketErrors = new Map();
 const targets = createTargetTracker();
 let active = null;
 let startedAt = null;
+let completedAt = null;
 let inventoryLookup = null;
 
 function marketError(error, fallback) {
@@ -96,7 +97,10 @@ async function refresh() {
     const failure = results.find(result => result.status === 'rejected');
     if (failure && !signal.aborted) throw failure.reason;
   } finally {
-    if (active === job) active = null;
+    if (active === job) {
+      completedAt = new Date().toISOString();
+      active = null;
+    }
   }
 }
 
@@ -104,6 +108,7 @@ function resetRefresh() {
   active?.controller.abort();
   active = null;
   startedAt = null;
+  completedAt = null;
   steam.clear();
   steamErrors.clear();
   dmarket.clear();
@@ -122,7 +127,8 @@ function snapshot() {
         target: targets.quote(row, lockedQuantity) };
     }),
     steamRateLimited: steamRateLimited(),
-    startedAt, active: active?.progress ?? null, targets: targets.status(), steamRequestIntervalMs: watchlist.steamRequestInterval(),
+    startedAt, completedAt, active: active?.progress ?? null, targets: targets.status(),
+    steamRequestIntervalMs: watchlist.steamRequestInterval(),
   };
 }
 

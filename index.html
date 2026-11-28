@@ -21,6 +21,7 @@
       </div>
     </header>
     <p class="status" id="status" role="status">Loading your watchlist…</p>
+    <p class="status dashboard-refresh-status" id="dashboard-refresh-status" role="status" hidden></p>
     <section aria-label="Portfolio summary" class="summary">
       <div><span>Open skins</span><strong id="holdings">—</strong></div>
       <div><span>Open units</span><strong id="units">—</strong></div>
@@ -81,10 +82,18 @@
     <section class="panel settings-panel" aria-labelledby="watch-settings-title">
       <h2 id="watch-settings-title">Refresh and alerts</h2>
       <div class="setting-controls">
-        <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh every 10 minutes</button>
+        <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh</button>
         <button type="button" class="secondary" id="browser-alerts" aria-pressed="false">Browser alerts</button>
       </div>
       <p class="setting-status" id="watch-status" role="status" hidden></p>
+      <form id="auto-refresh-interval-form">
+        <label for="auto-refresh-minutes">Auto refresh interval (minutes)</label>
+        <div class="setting-controls">
+          <input id="auto-refresh-minutes" type="number" min="1" step="any" value="10" required>
+          <button type="submit" class="primary">Save interval</button>
+        </div>
+        <p class="setting-status" id="auto-refresh-interval-status" role="status" hidden></p>
+      </form>
     </section>
     <section class="panel settings-panel" aria-labelledby="watchlist-settings-title">
       <h2 id="watchlist-settings-title">Watchlist</h2>

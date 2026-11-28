@@ -1,4 +1,4 @@
-import { AUTO_REFRESH_MS, createHighlightWatch } from './highlight-watch.mjs';
+import { createHighlightWatch } from './highlight-watch.mjs';
 
 const el = id => document.getElementById(id);
 const dashboardTitle = document.title;
@@ -13,6 +13,8 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 const headings = Array.from(document.querySelectorAll('th[data-sort]'));
 const refreshButton = el('refresh');
 const autoRefresh = el('auto-refresh');
+const autoRefreshMinutes = el('auto-refresh-minutes');
+const autoRefreshIntervalStatus = el('auto-refresh-interval-status');
 const browserAlerts = el('browser-alerts');
 const steamDelay = el('steam-delay');
 const saveSteamDelay = el('save-steam-delay');
@@ -39,6 +41,9 @@ const removeConfirmation = el('remove-confirmation');
 const startRemoveButton = el('start-remove-skin');
 const highlightWatch = createHighlightWatch();
 const autoRefreshPreference = 'rust-skins-auto-refresh';
+const autoRefreshIntervalPreference = 'rust-skins-auto-refresh-interval-ms';
+const minuteMs = 60_000;
+const defaultAutoRefreshInterval = 10 * minuteMs;
 const browserAlertsPreference = 'rust-skins-browser-alerts';
 const highlightingPreference = 'rust-skins-highlighting';
 const highlightedOnlyPreference = 'rust-skins-highlighted-only';
@@ -49,6 +54,9 @@ let state;
 let polling;
 let actionMessage = '';
 let autoRefreshAt = 0;
+let autoRefreshInterval = defaultAutoRefreshInterval;
+let autoRefreshRetryAt = 0;
+let autoRefreshNeedsDeadline = false;
 let alertsEnabled = false;
 let highlightingEnabled = true;
 let highlightedOnly = false;
@@ -234,23 +242,60 @@ function render() {
   renderTargetStatus(positions);
   const progress = state.active && (state.active.total
     ? `Refreshing Steam · ${state.active.completed} / ${state.active.total} · up to 15 requests/min` : 'Preparing refresh…');
-  const stamp = state.startedAt ? `Refresh started ${time.format(new Date(state.startedAt))}` : 'Ready to refresh.';
+  const stamp = !state.active && state.completedAt
+    ? `Refresh finished ${time.format(new Date(state.completedAt))}`
+    : state.startedAt ? `Refresh started ${time.format(new Date(state.startedAt))}` : 'Ready to refresh.';
   const failures = state.rows.filter(row => row.steamError).length;
   const dmarketFailures = state.rows.filter(dmarketError).length;
   el('status').textContent = [
-    progress || stamp, actionMessage, state.dmarketError,
+    progress, stamp, actionMessage, state.dmarketError,
     !state.dmarketError && dmarketFailures > 0 &&
       `DMarket prices unavailable for ${dmarketFailures} ${dmarketFailures === 1 ? 'skin' : 'skins'}. Any previous quotes are marked stale.`,
     state.steamRateLimited && 'Steam rate limited requests. Try again in five minutes.',
     failures > 0 && `Steam returned errors for ${failures} tracked ${failures === 1 ? 'skin' : 'skins'}.`,
   ].filter(Boolean).join(' · ');
-  const refreshing = Boolean(refreshPending || state.active || state.targets.progress);
+  const refreshing = refreshInProgress();
   refreshButton.disabled = refreshing || !state.rows.length;
   refreshButton.textContent = refreshing ? 'Refreshing…' : 'Refresh prices';
   for (const th of headings) {
     th.setAttribute('aria-sort', th.dataset.sort === sort ? ascending ? 'ascending' : 'descending' : 'none');
   }
   renderRows(visible.toSorted(compare));
+}
+
+function saveAutoRefreshDeadline(deadline) {
+  autoRefreshAt = deadline;
+  const preference = autoRefreshNeedsDeadline ? 'true' : String(deadline || false);
+  try { sessionStorage.setItem(autoRefreshPreference, preference); } catch {}
+}
+
+function validAutoRefreshInterval(interval) {
+  return Number.isSafeInteger(interval) && interval >= minuteMs
+    && Number.isFinite(new Date(Date.now() + interval).valueOf());
+}
+
+function applyAutoRefreshInterval(interval) {
+  if (autoRefreshAt && interval !== autoRefreshInterval) {
+    saveAutoRefreshDeadline(autoRefreshAt + interval - autoRefreshInterval);
+  }
+  autoRefreshInterval = interval;
+  autoRefreshMinutes.value = interval / minuteMs;
+  renderWatchStatus();
+}
+
+function alignAutoRefreshDeadline(completedAt) {
+  if (!autoRefreshAt) return;
+  const deadline = Date.parse(completedAt) + autoRefreshInterval;
+  if (autoRefreshNeedsDeadline) {
+    autoRefreshNeedsDeadline = false;
+    saveAutoRefreshDeadline(Number.isFinite(deadline) ? deadline : Date.now() + autoRefreshInterval);
+  } else if (deadline > autoRefreshAt) {
+    saveAutoRefreshDeadline(deadline);
+  }
+}
+
+function refreshInProgress() {
+  return Boolean(refreshPending || state?.active || state?.targets?.progress);
 }
 
 function renderWatchStatus() {
@@ -261,10 +306,18 @@ function renderWatchStatus() {
   const alerts = notificationFailed || !permission ? 'Browser alerts unavailable'
     : permission === 'granted' ? ''
       : permission === 'denied' ? 'Browser alerts blocked' : 'Allow notifications to receive alerts';
-  const deadline = autoRefreshAt > Date.now()
-    ? `Next auto refresh at ${time.format(new Date(autoRefreshAt))}` : 'Auto refresh due';
-  status.textContent = [autoRefreshAt && deadline, alertsEnabled && alerts].filter(Boolean).join(' · ');
+  const next = Math.max(autoRefreshAt, autoRefreshRetryAt);
+  const deadline = !autoRefreshAt ? ''
+    : state && state.completedAt === undefined ? 'Restart the dashboard server to use the updated auto refresh timer.'
+    : refreshInProgress() ? 'Auto refresh countdown starts when this refresh finishes.'
+    : autoRefreshNeedsDeadline ? 'Checking when the last refresh finished…'
+    : next > Date.now() ? `Next auto refresh at ${time.format(new Date(next))}`
+      : 'Auto refresh due';
+  status.textContent = [deadline, alertsEnabled && alerts].filter(Boolean).join(' · ');
   status.hidden = !status.textContent;
+  const dashboardStatus = el('dashboard-refresh-status');
+  dashboardStatus.textContent = deadline;
+  dashboardStatus.hidden = !deadline;
 }
 
 function showSettingsPage(moveFocus) {
@@ -327,6 +380,7 @@ async function readDashboard() {
     const response = await fetch('/api/dashboard');
     if (!response.ok) throw new Error();
     state = await response.json();
+    if (state.completedAt !== undefined && !refreshInProgress()) alignAutoRefreshDeadline(state.completedAt);
     if (state.steamRequestIntervalMs === undefined) {
       steamDelayStatus.textContent = 'Restart the dashboard server to load Steam request settings.';
     } else {
@@ -342,13 +396,14 @@ async function readDashboard() {
     schedule(5000);
     return;
   }
-  const busy = state.active || state.targets.progress || refreshPending;
-  const remaining = autoRefreshAt - Date.now();
-  if (autoRefreshAt && !busy && remaining <= 0) {
+  const busy = refreshInProgress();
+  const autoRefreshReady = autoRefreshAt && state.completedAt !== undefined;
+  const remaining = Math.max(autoRefreshAt, autoRefreshRetryAt) - Date.now();
+  if (autoRefreshReady && !busy && remaining <= 0) {
     void refreshPrices();
     return;
   }
-  schedule(busy ? 1200 : autoRefreshAt ? Math.min(12000, remaining) : 12000);
+  schedule(busy ? 1200 : autoRefreshReady ? Math.min(12000, remaining) : 12000);
 }
 
 async function refreshPrices() {
@@ -356,13 +411,14 @@ async function refreshPrices() {
   refreshPending = true;
   actionMessage = '';
   refreshButton.disabled = true;
-  if (autoRefreshAt) autoRefreshAt = Date.now() + AUTO_REFRESH_MS;
   renderWatchStatus();
   try {
     const response = await fetch('/api/refresh', { method: 'POST' });
     if (!response.ok && response.status !== 409) throw new Error();
+    autoRefreshRetryAt = 0;
   } catch {
     actionMessage = 'Refresh could not be started.';
+    if (autoRefreshAt) autoRefreshRetryAt = Date.now() + 5000;
   } finally {
     refreshPending = false;
   }
@@ -789,9 +845,35 @@ el('steam-delay-form').addEventListener('submit', async event => {
   }
 });
 autoRefresh.addEventListener('click', () => {
-  autoRefreshAt = autoRefreshAt ? 0 : Date.now() + AUTO_REFRESH_MS;
-  try { sessionStorage.setItem(autoRefreshPreference, String(autoRefreshAt !== 0)); } catch {}
+  autoRefreshNeedsDeadline = !autoRefreshAt;
+  saveAutoRefreshDeadline(autoRefreshNeedsDeadline ? Date.now() + autoRefreshInterval : 0);
+  autoRefreshRetryAt = 0;
   renderWatchStatus();
+  if (autoRefreshAt) void sync();
+});
+el('auto-refresh-interval-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const interval = Math.round(autoRefreshMinutes.valueAsNumber * minuteMs);
+  autoRefreshIntervalStatus.hidden = false;
+  if (!validAutoRefreshInterval(interval)) {
+    autoRefreshIntervalStatus.textContent = 'Enter a valid interval of at least 1 minute.';
+    return;
+  }
+  applyAutoRefreshInterval(interval);
+  try {
+    localStorage.setItem(autoRefreshIntervalPreference, String(interval));
+    autoRefreshIntervalStatus.textContent = 'Auto refresh interval saved.';
+  } catch {
+    autoRefreshIntervalStatus.textContent = 'Interval updated for this tab. Your browser couldn’t save it.';
+  }
+  if (autoRefreshAt) void sync();
+});
+window.addEventListener('storage', event => {
+  if (event.key !== autoRefreshIntervalPreference || event.storageArea !== localStorage) return;
+  const interval = Number(event.newValue);
+  applyAutoRefreshInterval(validAutoRefreshInterval(interval) ? interval : defaultAutoRefreshInterval);
+  autoRefreshIntervalStatus.hidden = true;
+  if (autoRefreshAt) void sync();
 });
 browserAlerts.addEventListener('click', async () => {
   alertsEnabled = !alertsEnabled;
@@ -828,9 +910,21 @@ for (const th of headings) th.querySelector('button').addEventListener('click', 
   render();
 });
 try {
+  const savedInterval = Number(localStorage.getItem(autoRefreshIntervalPreference));
+  if (validAutoRefreshInterval(savedInterval)) autoRefreshInterval = savedInterval;
+} catch {}
+autoRefreshMinutes.value = autoRefreshInterval / minuteMs;
+try {
   highlightingEnabled = sessionStorage.getItem(highlightingPreference) !== 'false';
   highlightedOnly = sessionStorage.getItem(highlightedOnlyPreference) === 'true';
-  if (sessionStorage.getItem(autoRefreshPreference) === 'true') autoRefreshAt = Date.now() + AUTO_REFRESH_MS;
+  const savedAutoRefresh = sessionStorage.getItem(autoRefreshPreference);
+  const deadline = Number(savedAutoRefresh);
+  if (savedAutoRefresh === 'true') {
+    autoRefreshNeedsDeadline = true;
+    autoRefreshAt = Date.now() + autoRefreshInterval;
+  } else if (Number.isSafeInteger(deadline) && deadline > 0) {
+    autoRefreshAt = deadline;
+  }
   const savedAlerts = sessionStorage.getItem(browserAlertsPreference);
   // The original toggle enabled both, so keep that setting on the first load.
   alertsEnabled = savedAlerts === null ? autoRefreshAt !== 0 : savedAlerts === 'true';

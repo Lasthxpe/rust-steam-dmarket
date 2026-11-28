@@ -10,7 +10,7 @@ The tool is in active development. The end goal is to build a tracker that compa
 - Lets you keep a personal watchlist of skins and optionally add your entry price and the quantity you hold.
 - Lets you load a public Steam Rust inventory, adjust quantities, and add skins individually or in bulk.
 - Estimates how much you'd get if you sold your holdings to DMarket targets, starting with the highest bid and checking how many units each bid can fill. The estimate excludes known trade-locked units and is before fees.
-- Highlights skins when the best DMarket bid is at least 75% of the best SCM ask. Use **Highlight qualifying skins** to toggle row styling and **Highlighted only** to show just the skins that meet the rule. Refreshes and browser alerts check the full watchlist. Auto-refresh every 10 minutes and browser alerts have separate controls.
+- Highlights skins when the best DMarket bid is at least 75% of the best SCM ask. Use **Highlight qualifying skins** to toggle row styling and **Highlighted only** to show just the skins that meet the rule. Refreshes and browser alerts check the full watchlist. Auto-refresh and browser alerts have separate controls.
 
 ## How to run it
 
@@ -36,7 +36,9 @@ If you import only part of a stack, the tool counts the unlocked units first. Wh
 
 If Steam can’t confirm a trade lock, the preview still shows the units it could confirm. Load the inventory again later to check the skipped units.
 
-Open **Settings** to turn on auto-refresh every 10 minutes or browser alerts. Keep the dashboard tab and local server open, and allow browser notifications when prompted. The first completed check sets the baseline for alerts.
+Open **Settings** to turn on **Auto refresh** or browser alerts. The auto-refresh interval defaults to 10 minutes. Enter a different interval and click **Save interval** to change it. Keep the dashboard tab and local server open, and allow browser notifications when prompted. The first completed check sets the baseline for alerts.
+
+The auto-refresh countdown starts when the current refresh finishes, including when you refresh manually. If the full interval has already passed since the last refresh finished when you turn on **Auto refresh**, the tool starts a refresh right away.
 
 If port 4180 is occupied, set `RUST_DASHBOARD_PORT` to an available port and open the address printed in the console.
 

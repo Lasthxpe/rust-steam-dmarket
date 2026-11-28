@@ -1,5 +1,3 @@
-export const AUTO_REFRESH_MS = 10 * 60_000;
-
 export function createHighlightWatch() {
   let previous = null;
   return {
