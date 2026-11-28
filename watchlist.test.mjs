@@ -118,3 +118,26 @@ test('inventory import saves selected trade locks, and rechecking keeps holdings
     { id: full.id, name: full.name, open: 1, entryPrice: 1.5 },
   ]);
 });
+
+test('Steam thumbnails survive import, edits and restart, and late lookups cannot attach to a renamed skin', async t => {
+  const path = await fixture(t);
+  const store = await openWatchlist(path);
+  const iconUrl = 'https://community.steamstatic.com/economy/image/Fixture_1/96fx96f';
+  await store.import([
+    { name: 'Stored', quantity: 1, iconUrl },
+    { name: 'Invalid image', quantity: 1, iconUrl: 'https://example.invalid/anything' },
+  ]);
+  const [stored, invalid] = (await openWatchlist(path)).items();
+  assert.equal(stored.iconUrl, iconUrl);
+  assert.equal(invalid.iconUrl, undefined);
+  const edited = await store.update(stored.id, { name: stored.name, quantity: 2, entryPrice: 3 });
+  assert.equal(edited.iconUrl, iconUrl);
+  const renamed = await store.update(edited.id, { name: 'Renamed', quantity: 2, entryPrice: 3 });
+  await store.saveIcon(renamed.id, stored.name, iconUrl);
+  assert.equal(store.items()[0].iconUrl, undefined);
+  await store.saveIcon(renamed.id, renamed.name, iconUrl);
+  assert.equal((await openWatchlist(path)).items()[0].iconUrl, iconUrl);
+  await store.reset();
+  await store.saveIcon(renamed.id, renamed.name, iconUrl);
+  assert.deepEqual((await openWatchlist(path)).items(), []);
+});

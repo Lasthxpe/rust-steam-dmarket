@@ -1,8 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { steamCurrency, usdRate } from './currency.mjs';
 import { DEFAULT_STEAM_REQUEST_INTERVAL_MS } from './settings.mjs';
+import { STEAM_APP, itemIcon, listingData, listingQueries } from './steam-listing.mjs';
 
-const STEAM_APP = 252490;
 const DMARKET_PATH = '/marketplace-api/v1/aggregated-prices';
 const TARGET_DEPTH_URL = 'https://api.dmarket.com/order-book/v1/market-depth';
 let steamRequestIntervalMs = DEFAULT_STEAM_REQUEST_INTERVAL_MS;
@@ -104,14 +104,35 @@ export async function steamFetch(url, options, waitForInventory) {
   }
 }
 
-export async function steamQuote(name, waitForInventory, signal) {
+export async function steamListingQuote(name, waitForInventory, signal) {
+  let iconUrl;
+  try {
+    const response = await steamFetch(steamUrl(name), { signal }, waitForInventory);
+    const queries = listingQueries(await response.text());
+    const item = listingData(queries, 'description', name);
+    if (item?.market_hash_name === name && Number(item.appid) === STEAM_APP) iconUrl = itemIcon(item);
+    const book = listingData(queries, 'orderbook', name);
+    return { iconUrl, quote: parseSteam({ data: { success: true, data: book } }) };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error.status === 429) throw error;
+    // An unavailable listing or changed page format can still have a working order book.
+    return { iconUrl };
+  }
+}
+
+async function steamOrderBook(name, waitForInventory, signal) {
   const url = new URL('https://steamcommunity.com/market/orderbook');
   url.search = new URLSearchParams({ q: 'Load', qp: JSON.stringify([STEAM_APP, name]) });
   const response = await steamFetch(url, {
     headers: { 'x-valve-request-type': 'queryAction' },
     signal,
   }, waitForInventory);
-  const quote = parseSteam(await response.json());
+  return parseSteam(await response.json());
+}
+
+export async function steamQuote(name, waitForInventory, signal, listingQuote) {
+  const quote = listingQuote ?? await steamOrderBook(name, waitForInventory, signal);
   if (quote.ask === null && quote.bid === null) return { ...quote, currency: 'USD' };
   const { rate, date } = await usdRate(quote.currency).catch(() => {
     throw new MarketError(`The ${quote.currency} to USD conversion is unavailable.`);

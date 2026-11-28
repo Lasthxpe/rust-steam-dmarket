@@ -8,6 +8,7 @@ coverage/
 watchlist*.json
 watchlist*.tmp
 .rust-skin-dashboard/
+/cache/
 *.xlsx
 .DS_Store
 Thumbs.db

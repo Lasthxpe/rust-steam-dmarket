@@ -11,6 +11,9 @@ const signedPercent = new Intl.NumberFormat('en-US', {
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const headings = Array.from(document.querySelectorAll('th[data-sort]'));
+const sortColumn = el('sort-column');
+const sortDirection = el('sort-direction');
+const columnLabels = new Map(Array.from(sortColumn.options, option => [option.value, option.label]));
 const refreshButton = el('refresh');
 const autoRefresh = el('auto-refresh');
 const autoRefreshMinutes = el('auto-refresh-minutes');
@@ -48,8 +51,10 @@ const browserAlertsPreference = 'rust-skins-browser-alerts';
 const highlightingPreference = 'rust-skins-highlighting';
 const highlightedOnlyPreference = 'rust-skins-highlighted-only';
 const targetToSteamAskThreshold = 0.75;
+const retrySkinIconAt = new Map();
 let sort = 'name';
 let ascending = true;
+let renderedRows = new Map();
 let state;
 let polling;
 let actionMessage = '';
@@ -71,6 +76,34 @@ let inventoryMode = '';
 let inventoryAction = null;
 let inventoryRows = [];
 let inventoryUnverifiedCount = 0;
+let keepLoadingInventory = false;
+
+function setText(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function setButtonText(button, value) {
+  setText(button.querySelector('[data-button-label]') ?? button, value);
+}
+
+function prependSkinIcon(container, source) {
+  if (!source || retrySkinIconAt.get(source) > Date.now()) return;
+  retrySkinIconAt.delete(source);
+  const image = document.createElement('img');
+  image.className = 'skin-icon';
+  image.alt = '';
+  image.width = 38;
+  image.height = 38;
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.referrerPolicy = 'no-referrer';
+  image.addEventListener('error', () => {
+    retrySkinIconAt.set(source, Date.now() + 5 * 60_000);
+    image.remove();
+  }, { once: true });
+  image.src = source;
+  container.prepend(image);
+}
 
 function targetQuote(row) {
   return row.target.market ?? row.dmarket;
@@ -106,31 +139,40 @@ function compare(a, b) {
   return ascending ? order : -order;
 }
 
-function cell(tr, value, info) {
+function cell(tr, column, value, info) {
   const td = tr.insertCell();
-  td.textContent = value ?? '—';
+  td.setAttribute('role', 'cell');
+  const label = document.createElement('span');
+  label.className = 'mobile-label';
+  label.textContent = columnLabels.get(column);
+  td.append(label, value ?? '—');
   if (value == null) td.className = 'missing';
   if (info) {
     td.title = info;
-    if (value == null) td.setAttribute('aria-label', info);
+    if (value == null) td.setAttribute('aria-label', columnLabels.get(column) + '. ' + info);
   }
   return td;
 }
 
-function quoteCell(tr, quote, side, error, sourceFailed, unmatched) {
+function quoteCell(tr, column, quote, side, error, unmatched) {
   const hasQuote = quote?.[side] != null;
   const checked = quote ? `Checked ${time.format(new Date(quote.at))}` : '';
-  const details = [checked, error, hasQuote && sourceFailed && 'Showing the last available quote',
+  const details = [checked, error, hasQuote && error && 'Showing the last available quote',
     !hasQuote && (quote ? unmatched : 'Awaiting quote')].filter(Boolean).join('. ');
-  const td = cell(tr, hasQuote ? usd.format(quote[side]) : null, details);
-  if (hasQuote && sourceFailed) td.classList.add('retained');
+  const td = cell(tr, column, hasQuote ? usd.format(quote[side]) : null, details);
+  if (error) {
+    const note = document.createElement('small');
+    note.className = 'quote-warning';
+    note.textContent = hasQuote ? 'Stale' : 'Unavailable';
+    td.append(note);
+  }
   return td;
 }
 
 function targetPriceCell(tr, row) {
   const quote = targetQuote(row);
   const sourceError = row.target.market ? '' : dmarketError(row);
-  const td = quoteCell(tr, quote, 'bid', sourceError, !!sourceError, 'No DMarket target returned');
+  const td = quoteCell(tr, 'target', quote, 'bid', sourceError, 'No DMarket target returned');
   if (!highlightingEnabled) return;
   const ratio = targetMatchRatio(row);
   if (ratio === null) return;
@@ -144,74 +186,124 @@ function targetPriceCell(tr, row) {
 function targetSaleCell(tr, row) {
   const { market, sale, error } = row.target;
   if (!sale) {
-    cell(tr, null, row.open ? error ?? 'Target ladder unchecked.' : 'No open units.');
+    const td = cell(tr, 'targetSale', null, row.open ? error ?? 'Target ladder unchecked.' : 'No open units.');
+    if (row.open && error) {
+      const note = document.createElement('small');
+      note.className = 'quote-warning';
+      note.textContent = 'Unavailable';
+      td.append(note);
+    }
     return;
   }
   const levels = sale.fills.map(fill => `${counts.format(fill.quantity)} × ${usd.format(fill.priceCents / 100)}`);
   const checked = time.format(new Date(market.at));
   const info = [`Ladder as of ${checked}`, 'Before fees', ...levels].join(' · ');
-  const td = cell(tr, usd.format(sale.grossCents / 100), info);
+  const td = cell(tr, 'targetSale', usd.format(sale.grossCents / 100), info);
   const coverage = document.createElement('small');
   coverage.textContent = `${counts.format(sale.filled)} / ${counts.format(row.open)} units`;
   td.append(coverage);
 }
 
+function priceRow(row) {
+  const tr = document.createElement('tr');
+  tr.setAttribute('role', 'row');
+  const name = document.createElement('th');
+  name.scope = 'row';
+  name.setAttribute('role', 'rowheader');
+  const a = document.createElement('a');
+  const title = document.createElement('span');
+  title.textContent = row.name;
+  a.append(title);
+  prependSkinIcon(a, row.iconPath ?? row.iconUrl);
+  a.href = row.steamUrl;
+  a.dataset.skinLink = row.id;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  const skin = document.createElement('div');
+  skin.className = 'skin-name';
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.className = 'edit-skin';
+  edit.dataset.editSkin = row.id;
+  edit.textContent = 'Edit';
+  edit.setAttribute('aria-label', `Edit ${row.name}`);
+  edit.addEventListener('click', () => openSkinDialog(row));
+  skin.append(a, edit);
+  name.append(skin);
+  tr.append(name);
+  const steamError = row.steamError;
+  quoteCell(tr, 'ask', row.steam, 'ask', steamError, 'No Steam sell listing returned');
+  quoteCell(tr, 'bid', row.steam, 'bid', steamError, 'No Steam buy order returned');
+  const marketError = dmarketError(row);
+  quoteCell(tr, 'dmarket', row.dmarket, 'ask', marketError, 'No DMarket listing returned');
+  targetPriceCell(tr, row);
+  cell(tr, 'usd', row.entryPrice == null ? null : entryUsd.format(row.entryPrice), 'Entry price per unit');
+  const quantity = cell(tr, 'open', counts.format(row.open));
+  if (row.lockedQuantity) {
+    const locked = document.createElement('small');
+    locked.textContent = `${counts.format(row.lockedQuantity)} trade locked`;
+    quantity.append(locked);
+  }
+  targetSaleCell(tr, row);
+  return tr;
+}
+
 function renderRows(rows) {
   const tbody = el('prices');
   const focused = document.activeElement;
-  let replacementFocus;
-  const body = document.createDocumentFragment();
+  const hadFocus = tbody.contains(focused);
+  const visible = new Map();
+  let next = tbody.firstElementChild;
   for (const row of rows) {
-    const tr = document.createElement('tr');
-    const name = document.createElement('th');
-    name.scope = 'row';
-    const a = document.createElement('a');
-    a.textContent = row.name;
-    a.href = row.steamUrl;
-    a.dataset.skinLink = row.id;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    const skin = document.createElement('div');
-    skin.className = 'skin-name';
-    const edit = document.createElement('button');
-    edit.type = 'button';
-    edit.className = 'edit-skin';
-    edit.dataset.editSkin = row.id;
-    edit.textContent = 'Edit';
-    edit.setAttribute('aria-label', `Edit ${row.name}`);
-    edit.addEventListener('click', () => openSkinDialog(row));
-    if (row.id === focused?.dataset.skinLink) replacementFocus = a;
-    if (row.id === focused?.dataset.editSkin) replacementFocus = edit;
-    skin.append(a, edit);
-    name.append(skin);
-    tr.append(name);
-    const steamError = row.steamError;
-    quoteCell(tr, row.steam, 'ask', steamError, !!steamError, 'No Steam sell listing returned');
-    quoteCell(tr, row.steam, 'bid', steamError, !!steamError, 'No Steam buy order returned');
-    const marketError = dmarketError(row);
-    quoteCell(tr, row.dmarket, 'ask', marketError, !!marketError, 'No DMarket listing returned');
-    targetPriceCell(tr, row);
-    cell(tr, row.entryPrice == null ? null : entryUsd.format(row.entryPrice), 'Entry price per unit');
-    const quantity = cell(tr, counts.format(row.open));
-    if (row.lockedQuantity) {
-      const locked = document.createElement('small');
-      locked.textContent = `${counts.format(row.lockedQuantity)} trade locked`;
-      quantity.append(locked);
+    // Polls update individual prices. Keep unchanged controls and thumbnails mounted.
+    const signature = JSON.stringify([row, highlightingEnabled, state.dmarketError]);
+    let entry = renderedRows.get(row.id);
+    if (entry?.signature !== signature) {
+      const tr = priceRow(row);
+      if (entry) {
+        if (entry.tr === next) next = tr;
+        entry.tr.replaceWith(tr);
+      }
+      entry = { tr, signature };
     }
-    targetSaleCell(tr, row);
-    body.append(tr);
+    visible.set(row.id, entry);
+    if (entry.tr !== next) tbody.insertBefore(entry.tr, next);
+    next = entry.tr.nextElementSibling;
   }
-  if (!rows.length) {
-    const tr = document.createElement('tr');
-    const message = !state.rows.length ? 'Your watchlist is empty. Add a skin to get started.'
-      : highlightedOnly ? 'No qualifying skins match this view.' : 'No skins match your search.';
-    const td = cell(tr, message);
-    td.colSpan = headings.length;
-    td.className = 'empty';
-    body.append(tr);
+  for (const [id, entry] of renderedRows) {
+    if (!visible.has(id)) entry.tr.remove();
   }
-  tbody.replaceChildren(body);
-  replacementFocus?.focus({ preventScroll: true });
+  renderedRows = visible;
+  if (hadFocus && document.activeElement !== focused) {
+    const { editSkin, skinLink } = focused.dataset;
+    const entry = visible.get(editSkin ?? skinLink);
+    const target = entry?.tr.querySelector(editSkin ? '.edit-skin' : '[data-skin-link]');
+    (target ?? (state.rows.length ? el('search') : addSkinButton)).focus({ preventScroll: true });
+  }
+}
+
+function renderWatchlistView(visible, query) {
+  const total = state.rows.length;
+  const filtered = Boolean(query || highlightedOnly);
+  const count = filtered && total ? `${counts.format(visible.length)} of ${counts.format(total)}` : counts.format(total);
+  setText(el('visible-count'), `${count} ${total === 1 ? 'skin' : 'skins'}`);
+  el('watchlist-tools').hidden = !total;
+  setText(el('view-options'), highlightedOnly ? 'Sort & filter (1)' : 'Sort & filter');
+  el('watchlist-empty').hidden = Boolean(total);
+  el('watchlist-no-results').hidden = !total || Boolean(visible.length);
+  el('price-table').hidden = !visible.length;
+  if (total && !visible.length) {
+    const message = query ? 'Try a different skin name or clear the filters.' : 'No skins currently meet the highlight rule.';
+    setText(el('no-results-text'), message);
+  }
+  sortColumn.value = sort;
+  const direction = sort === 'name' ? (ascending ? 'A to Z' : 'Z to A') : (ascending ? 'Low to high' : 'High to low');
+  setButtonText(sortDirection, direction);
+  sortDirection.setAttribute('aria-label', `${direction}. Reverse sort order`);
+  for (const th of headings) {
+    if (th.dataset.sort === sort) th.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
+  }
 }
 
 function renderTargetStatus(positions) {
@@ -221,7 +313,7 @@ function renderTargetStatus(positions) {
     progress && `Refreshing DMarket target ladders · ${progress.completed} / ${progress.total}`,
     !progress && failures > 0 && `${counts.format(failures)} open skins have unavailable target ladders.`,
   ].filter(Boolean).join(' · ');
-  el('target-message').textContent = message;
+  setText(el('target-message'), message);
   el('target-message').hidden = !message;
 }
 
@@ -238,6 +330,8 @@ function render() {
   el('holdings').textContent = counts.format(positions.length);
   el('units').textContent = counts.format(units);
   el('cost').textContent = covered ? usd.format(cost) : '—';
+  el('cost').closest('.summary').classList.toggle('wide-numbers',
+    el('cost').textContent.length > 7 || counts.format(units).length > 6);
   el('coverage').textContent = covered < units ? `${counts.format(covered)} of ${counts.format(units)} units priced` : '';
   renderTargetStatus(positions);
   const progress = state.active && (state.active.total
@@ -247,19 +341,18 @@ function render() {
     : state.startedAt ? `Refresh started ${time.format(new Date(state.startedAt))}` : 'Ready to refresh.';
   const failures = state.rows.filter(row => row.steamError).length;
   const dmarketFailures = state.rows.filter(dmarketError).length;
-  el('status').textContent = [
-    progress, stamp, actionMessage, state.dmarketError,
+  setText(el('status'), [
+    progress, state.rows.length ? stamp : '', actionMessage, state.dmarketError,
     !state.dmarketError && dmarketFailures > 0 &&
       `DMarket prices unavailable for ${dmarketFailures} ${dmarketFailures === 1 ? 'skin' : 'skins'}. Any previous quotes are marked stale.`,
     state.steamRateLimited && 'Steam rate limited requests. Try again in five minutes.',
     failures > 0 && `Steam returned errors for ${failures} tracked ${failures === 1 ? 'skin' : 'skins'}.`,
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(' · '));
   const refreshing = refreshInProgress();
   refreshButton.disabled = refreshing || !state.rows.length;
-  refreshButton.textContent = refreshing ? 'Refreshing…' : 'Refresh prices';
-  for (const th of headings) {
-    th.setAttribute('aria-sort', th.dataset.sort === sort ? ascending ? 'ascending' : 'descending' : 'none');
-  }
+  refreshButton.hidden = !state.rows.length;
+  setButtonText(refreshButton, refreshing ? 'Refreshing…' : 'Refresh prices');
+  renderWatchlistView(visible, query);
   renderRows(visible.toSorted(compare));
 }
 
@@ -303,20 +396,22 @@ function renderWatchStatus() {
   autoRefresh.setAttribute('aria-pressed', autoRefreshAt !== 0);
   browserAlerts.setAttribute('aria-pressed', alertsEnabled);
   const permission = globalThis.Notification?.permission;
-  const alerts = notificationFailed || !permission ? 'Browser alerts unavailable'
+  const alerts = notificationFailed || !permission ? 'This browser could not show notifications.'
     : permission === 'granted' ? ''
-      : permission === 'denied' ? 'Browser alerts blocked' : 'Allow notifications to receive alerts';
+      : permission === 'denied' ? 'Notifications are blocked. Allow them for this site in your browser settings.'
+        : 'Allow notifications in your browser to receive alerts.';
   const next = Math.max(autoRefreshAt, autoRefreshRetryAt);
   const deadline = !autoRefreshAt ? ''
     : state && state.completedAt === undefined ? 'Restart the dashboard server to use the updated auto refresh timer.'
+    : state && !state.rows.length ? 'Auto refresh is waiting for your first skin.'
     : refreshInProgress() ? 'Auto refresh countdown starts when this refresh finishes.'
     : autoRefreshNeedsDeadline ? 'Checking when the last refresh finished…'
     : next > Date.now() ? `Next auto refresh at ${time.format(new Date(next))}`
       : 'Auto refresh due';
-  status.textContent = [deadline, alertsEnabled && alerts].filter(Boolean).join(' · ');
+  setText(status, [deadline, alertsEnabled && alerts].filter(Boolean).join(' · '));
   status.hidden = !status.textContent;
   const dashboardStatus = el('dashboard-refresh-status');
-  dashboardStatus.textContent = deadline;
+  setText(dashboardStatus, deadline);
   dashboardStatus.hidden = !deadline;
 }
 
@@ -324,10 +419,23 @@ function showSettingsPage(moveFocus) {
   const settingsOpen = location.hash === '#settings';
   el('dashboard').hidden = settingsOpen;
   el('settings').hidden = !settingsOpen;
-  document.querySelector('.skip-link').hidden = settingsOpen;
+  const skip = el('skip-main');
+  skip.href = settingsOpen ? '#settings-title' : '#watchlist';
+  setText(skip, settingsOpen ? 'Skip to settings' : 'Skip to watchlist');
+  const current = el(settingsOpen ? 'open-settings' : 'nav-watchlist');
+  const other = el(settingsOpen ? 'nav-watchlist' : 'open-settings');
+  current.setAttribute('aria-current', 'page');
+  other.removeAttribute('aria-current');
   document.title = settingsOpen ? `Settings · ${dashboardTitle}` : dashboardTitle;
-  if (moveFocus) el(settingsOpen ? 'settings-title' : 'open-settings').focus();
+  if (moveFocus) el(settingsOpen ? 'settings-title' : 'dashboard-title').focus({ preventScroll: true });
 }
+
+el('skip-main').addEventListener('click', event => {
+  event.preventDefault();
+  const target = el('settings').hidden ? el('watchlist') : el('settings-title');
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: 'start' });
+});
 
 function renderSteamDelay(intervalMs) {
   if (steamDelaySaving || intervalMs === savedSteamInterval) return;
@@ -382,22 +490,22 @@ async function readDashboard() {
     state = await response.json();
     if (state.completedAt !== undefined && !refreshInProgress()) alignAutoRefreshDeadline(state.completedAt);
     if (state.steamRequestIntervalMs === undefined) {
-      steamDelayStatus.textContent = 'Restart the dashboard server to load Steam request settings.';
+      setText(steamDelayStatus, 'Restart the dashboard server to load Steam request settings.');
     } else {
       renderSteamDelay(state.steamRequestIntervalMs);
     }
-    trackInventoryRows();
+    trackInventoryRows(true);
     reportHighlights();
     render();
     renderWatchStatus();
   } catch {
-    el('status').textContent = 'Dashboard server is unavailable. Reopen it to continue.';
-    if (savedSteamInterval === undefined) steamDelayStatus.textContent = 'Could not load the saved delay. Retrying…';
+    setText(el('status'), 'Dashboard server is unavailable. Reopen it to continue.');
+    if (savedSteamInterval === undefined) setText(steamDelayStatus, 'Could not load the saved delay. Retrying…');
     schedule(5000);
     return;
   }
   const busy = refreshInProgress();
-  const autoRefreshReady = autoRefreshAt && state.completedAt !== undefined;
+  const autoRefreshReady = autoRefreshAt && state.rows.length && state.completedAt !== undefined;
   const remaining = Math.max(autoRefreshAt, autoRefreshRetryAt) - Date.now();
   if (autoRefreshReady && !busy && remaining <= 0) {
     void refreshPrices();
@@ -476,15 +584,20 @@ async function updateWatchlist(method, values) {
   actionMessage = removing ? 'Skin removed.' : `Skin ${adding ? 'added' : 'updated'}. Refresh prices to check quotes.`;
   if (adding) el('search').value = '';
   skinDialog.close();
+  if (removing) addSkinButton.focus();
   await syncPending;
   await sync();
-  if (removing) addSkinButton.focus();
 }
 
 addSkinButton.addEventListener('click', () => openSkinDialog());
 el('cancel-skin').addEventListener('click', () => skinDialog.close());
 skinDialog.addEventListener('cancel', event => {
   if (watchlistPending) event.preventDefault();
+});
+skinDialog.addEventListener('close', () => {
+  if (document.activeElement !== document.body || el('dashboard').hidden) return;
+  const edit = editingSkin && document.querySelector(`[data-edit-skin="${CSS.escape(editingSkin.id)}"]`);
+  (edit || addSkinButton).focus({ preventScroll: true });
 });
 skinForm.addEventListener('submit', event => {
   event.preventDefault();
@@ -565,9 +678,9 @@ function updateInventoryControls() {
     ].filter(Boolean).join(' · ');
     row.status.hidden = !row.status.textContent;
   }
-  el('inventory-summary').textContent = inventoryRows.length
+  setText(el('inventory-summary'), inventoryRows.length
     ? `${counts.format(inventoryRows.length)} Rust skins · ${counts.format(available.length)} ready to add`
-    : inventoryUnverifiedCount ? 'No Rust skins could be confirmed.' : 'No Rust skins found in this inventory.';
+    : inventoryUnverifiedCount ? 'No Rust skins could be confirmed.' : 'No Rust skins found in this inventory.');
 }
 
 function setInventoryMode(mode = '', action = null) {
@@ -575,20 +688,22 @@ function setInventoryMode(mode = '', action = null) {
   inventoryAction = action;
   inventoryProfile.disabled = Boolean(mode);
   inventoryPreviewButton.disabled = Boolean(mode);
-  inventoryCloseButton.disabled = Boolean(mode);
+  inventoryCloseButton.disabled = Boolean(mode) && mode !== 'preview';
   inventoryPreviewButton.setAttribute('aria-busy', mode === 'preview');
   inventoryPreviewButton.textContent = mode === 'preview' ? 'Loading inventory…' : 'Load inventory';
   el('inventory-loading').hidden = mode !== 'preview';
   updateInventoryControls();
 }
 
-function trackInventoryRows() {
-  if (!inventoryDialog.open || !inventoryRows.length) return;
+function trackInventoryRows(freshDashboard = false) {
+  if (!state || !inventoryRows.length) return;
   const names = new Set(state?.rows.map(row => row.name));
   let changed = false;
   for (const row of inventoryRows) {
-    if (!row.tracked && names.has(row.name)) {
-      row.tracked = true;
+    const tracked = names.has(row.name);
+    // Only a fresh dashboard response can undo an import confirmed by the server.
+    if (row.tracked !== tracked && (tracked || freshDashboard)) {
+      row.tracked = tracked;
       changed = true;
     }
   }
@@ -639,7 +754,11 @@ function showInventoryPreview(items = null, { unverifiedCount = 0, rateLimited =
     const row = { ...item, controls, input, button, status };
     button.addEventListener('click', () => void importInventoryRows([row], button));
     controls.append(label, button);
-    li.append(name, quantity, controls);
+    const itemName = document.createElement('div');
+    itemName.className = 'inventory-item';
+    itemName.append(name);
+    prependSkinIcon(itemName, item.iconPath ?? item.iconUrl);
+    li.append(itemName, quantity, controls);
     list.append(li);
     inventoryRows.push(row);
   }
@@ -664,13 +783,24 @@ async function requestInventory(endpoint, values, fallback, method = 'POST') {
 
 el('open-inventory').addEventListener('click', () => {
   inventoryDialog.showModal();
-  inventoryProfile.focus();
+  trackInventoryRows();
+  if (inventoryMode === 'preview') inventoryCloseButton.focus();
+  else if (!el('inventory-preview').hidden) el('inventory-summary').focus();
+  else inventoryProfile.focus();
 });
-inventoryCloseButton.addEventListener('click', () => inventoryDialog.close());
+inventoryCloseButton.addEventListener('click', () => {
+  keepLoadingInventory = inventoryMode === 'preview';
+  inventoryDialog.close();
+});
 inventoryDialog.addEventListener('cancel', event => {
-  if (inventoryMode) event.preventDefault();
+  keepLoadingInventory = inventoryMode === 'preview';
+  if (inventoryCloseButton.disabled) event.preventDefault();
 });
 inventoryDialog.addEventListener('close', () => {
+  if (keepLoadingInventory) {
+    keepLoadingInventory = false;
+    return;
+  }
   inventoryProfile.value = '';
   showInventoryError();
   showInventoryResult();
@@ -694,6 +824,9 @@ el('inventory-form').addEventListener('submit', async event => {
     return;
   }
   setInventoryMode('preview');
+  const loading = el('inventory-loading');
+  loading.tabIndex = -1;
+  loading.focus();
   let previewed = false;
   try {
     const result = await requestInventory('/api/steam-inventory', { profile }, 'Could not preview the Steam inventory.');
@@ -706,9 +839,11 @@ el('inventory-form').addEventListener('submit', async event => {
   } catch (error) {
     showInventoryError(error.message || 'Could not preview the Steam inventory.');
   } finally {
+    const focusResult = inventoryDialog.open && document.activeElement === loading;
     setInventoryMode();
-    if (previewed) el('inventory-summary').focus();
-    else inventoryProfile.focus();
+    if (focusResult) {
+      (previewed ? el('inventory-summary') : inventoryProfile).focus();
+    }
   }
 });
 async function importInventoryRows(rows, initiator) {
@@ -726,7 +861,8 @@ async function importInventoryRows(rows, initiator) {
     return;
   }
   const items = selected.map(row => ({
-    name: row.name, quantity: row.input.valueAsNumber, inventoryQuantity: row.quantity, tradeLocks: row.tradeLocks,
+    name: row.name, iconUrl: row.iconUrl, quantity: row.input.valueAsNumber,
+    inventoryQuantity: row.quantity, tradeLocks: row.tradeLocks,
   }));
   setInventoryMode('import', initiator);
   let result;
@@ -891,24 +1027,39 @@ document.addEventListener('visibilitychange', () => {
   if ((autoRefreshAt || alertsEnabled) && document.visibilityState === 'visible') void sync();
 });
 el('search').addEventListener('input', render);
+el('view-options').addEventListener('click', event => {
+  const button = event.currentTarget;
+  button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+});
 highlightToggle.addEventListener('click', () => {
   highlightingEnabled = !highlightingEnabled;
   highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
   try { sessionStorage.setItem(highlightingPreference, String(highlightingEnabled)); } catch {}
   render();
 });
-highlightedOnlyToggle.addEventListener('click', () => {
-  highlightedOnly = !highlightedOnly;
+function setHighlightedOnly(value) {
+  highlightedOnly = value;
   highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
   try { sessionStorage.setItem(highlightedOnlyPreference, String(highlightedOnly)); } catch {}
+}
+highlightedOnlyToggle.addEventListener('click', () => {
+  setHighlightedOnly(!highlightedOnly);
   render();
 });
-for (const th of headings) th.querySelector('button').addEventListener('click', () => {
-  const column = th.dataset.sort;
+el('clear-filters').addEventListener('click', () => {
+  el('search').value = '';
+  setHighlightedOnly(false);
+  render();
+  el('search').focus();
+});
+function chooseSort(column) {
   ascending = sort === column ? !ascending : column === 'name';
   sort = column;
   render();
-});
+}
+for (const th of headings) th.querySelector('button').addEventListener('click', () => chooseSort(th.dataset.sort));
+sortColumn.addEventListener('change', () => chooseSort(sortColumn.value));
+sortDirection.addEventListener('click', () => chooseSort(sort));
 try {
   const savedInterval = Number(localStorage.getItem(autoRefreshIntervalPreference));
   if (validAutoRefreshInterval(savedInterval)) autoRefreshInterval = savedInterval;

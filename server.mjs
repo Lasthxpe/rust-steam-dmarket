@@ -4,10 +4,12 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openWatchlist, WatchlistError } from './watchlist.mjs';
-import { dmarketQuoteBatches, MarketError, setSteamRequestInterval, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
+import { dmarketQuoteBatches, MarketError, setSteamRequestInterval, steamListingQuote, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
 import { steamInventory } from './steam-inventory.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
 import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
+import { createIconCache } from './icon-cache.mjs';
+import { localIconPath, steamIconUrl } from './steam-listing.mjs';
 
 const args = process.argv.slice(2);
 const dataPath = resolve(process.env.RUST_WATCHLIST_PATH ?? join(homedir(), '.rust-skin-dashboard', 'watchlist.json'));
@@ -22,8 +24,11 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/highlight-watch.mjs', ['highlight-watch.mjs', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/art/market-crate.webp', ['art/market-crate.webp', 'image/webp']],
 ]);
 const steam = new Map();
+const getIcon = createIconCache();
+const iconRetryAt = new Map();
 const dmarket = new Map();
 const steamErrors = new Map();
 const dmarketErrors = new Map();
@@ -49,17 +54,36 @@ async function refreshDmarket(names, signal) {
   }
 }
 
-async function refreshSteam(names, signal, progress) {
-  const queue = names.toSorted((left, right) =>
-    (steam.get(left)?.at ?? '').localeCompare(steam.get(right)?.at ?? ''));
-  for (const [index, name] of queue.entries()) {
+async function refreshSteam(rows, signal, progress) {
+  const now = Date.now();
+  for (const [name, retryAt] of iconRetryAt) {
+    if (retryAt <= now) iconRetryAt.delete(name);
+  }
+  const queue = rows.toSorted((left, right) =>
+    (steam.get(left.name)?.at ?? '').localeCompare(steam.get(right.name)?.at ?? ''));
+  const waitForInventory = () => inventoryLookup;
+  for (const [index, row] of queue.entries()) {
+    const { name } = row;
     if (signal.aborted) break;
     if (steamRateLimited()) {
       markSteamLimited(queue.slice(index));
       break;
     }
     try {
-      const quote = await steamQuote(name, () => inventoryLookup, signal);
+      let listing;
+      if (!row.iconUrl && !iconRetryAt.has(name)) {
+        listing = await steamListingQuote(name, waitForInventory, signal);
+        if (signal.aborted) break;
+        if (listing.iconUrl) {
+          await watchlist.saveIcon(row.id, name, listing.iconUrl).catch(() => {
+            console.error('Could not save a Steam thumbnail to the watchlist.');
+          });
+        } else {
+          const retryMinutes = listing.quote ? 24 * 60 : 15;
+          iconRetryAt.set(name, Date.now() + retryMinutes * 60_000);
+        }
+      }
+      const quote = await steamQuote(name, waitForInventory, signal, listing?.quote);
       if (signal.aborted) break;
       steam.set(name, quote);
       steamErrors.delete(name);
@@ -75,13 +99,13 @@ async function refreshSteam(names, signal, progress) {
   }
 }
 
-function markSteamLimited(names) {
-  for (const name of names) steamErrors.set(name, 'Steam rate limited this refresh.');
+function markSteamLimited(rows) {
+  for (const row of rows) steamErrors.set(row.name, 'Steam rate limited this refresh.');
 }
 
 async function refresh() {
-  if (active) return;
   const rows = watchlist.items();
+  if (active || !rows.length) return;
   const names = rows.map(row => row.name);
   const controller = new AbortController();
   const { signal } = controller;
@@ -90,9 +114,8 @@ async function refresh() {
   startedAt = new Date().toISOString();
   active = job;
   try {
-    if (!names.length) return;
     const results = await Promise.allSettled([
-      refreshDmarket(names, signal), refreshSteam(names, signal, progress), targets.refresh(rows, signal),
+      refreshDmarket(names, signal), refreshSteam(rows, signal, progress), targets.refresh(rows, signal),
     ]);
     const failure = results.find(result => result.status === 'rejected');
     if (failure && !signal.aborted) throw failure.reason;
@@ -110,6 +133,7 @@ function resetRefresh() {
   startedAt = null;
   completedAt = null;
   steam.clear();
+  iconRetryAt.clear();
   steamErrors.clear();
   dmarket.clear();
   dmarketErrors.clear();
@@ -121,7 +145,7 @@ function snapshot() {
   return {
     rows: watchlist.items().map(({ tradeLocks, ...row }) => {
       const lockedQuantity = lockedUnits(activeTradeLocks(tradeLocks, now));
-      return { ...row, lockedQuantity, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
+      return { ...row, iconPath: localIconPath(row.iconUrl), lockedQuantity, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
         dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
         dmarketError: dmarketErrors.get(row.name) ?? null,
         target: targets.quote(row, lockedQuantity) };
@@ -200,7 +224,7 @@ async function previewInventory(request, response) {
     const { items, unverifiedCount, rateLimited } = await lookup;
     const tracked = new Set(watchlist.items().map(row => row.name));
     return json(response, 200, {
-      items: items.map(item => ({ ...item, tracked: tracked.has(item.name) })),
+      items: items.map(item => ({ ...item, iconPath: localIconPath(item.iconUrl), tracked: tracked.has(item.name) })),
       unverifiedCount, rateLimited,
     });
   } catch (error) {
@@ -225,6 +249,19 @@ async function saveInventory(request, response) {
   }
 }
 
+async function serveIcon(key, response) {
+  const source = steamIconUrl(key);
+  if (!source) return json(response, 404, { error: 'Unknown skin icon.' });
+  try {
+    const { bytes, type } = await getIcon(source);
+    response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'private, max-age=31536000, immutable' });
+    response.end(bytes);
+  } catch (error) {
+    if (error.code) console.warn('Skin icon cache:', error.code);
+    json(response, 502, { error: 'Could not load the skin icon.' });
+  }
+}
+
 const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -232,6 +269,9 @@ const server = createServer(async (request, response) => {
   response.setHeader('Referrer-Policy', 'no-referrer');
   if (request.headers.host !== `${host}:${port}`) return json(response, 403, { error: 'Open the printed dashboard address.' });
   if (request.method === 'GET' && request.url === '/api/dashboard') return json(response, 200, snapshot());
+  if (request.method === 'GET' && request.url.startsWith('/skin-icons/')) {
+    return serveIcon(request.url.slice('/skin-icons/'.length), response);
+  }
   if (request.method === 'PATCH' && request.url === '/api/settings') return updateSettings(request, response);
   if (request.method === 'POST' && ['/api/steam-inventory', '/api/watchlist/import'].includes(request.url)) {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Import inventory from the dashboard page.' });

@@ -1,4 +1,5 @@
 import { MarketError, steamFetch, steamUrl } from './markets.mjs';
+import { itemIcon, listingData, listingQueries } from './steam-listing.mjs';
 
 const steamCommunity = 'https://steamcommunity.com';
 const rustInventory = '252490/2';
@@ -96,13 +97,10 @@ async function hasMarketableClass(item, request) {
   try {
     const response = await request(new URL(steamUrl(marketName(item))));
     const html = await response.text();
-    const raw = /<script\b[^>]*\bid="valve-ssr-data"[^>]*>([\s\S]*?)<\/script>/i.exec(html)?.[1];
-    if (!raw) return 'unverified';
-    const queries = JSON.parse(JSON.parse(raw).renderContext.queryData).queries;
-    if (!Array.isArray(queries)) return 'unverified';
-    return queries.some(({ queryKey, state }) => queryKey?.[0] === 'market' && queryKey[1] === 'description' &&
-      queryKey[2] === 252490 && queryKey[3] === marketName(item) && isMarketable(state?.data) &&
-      state.data.classid === item.classid && marketName(state.data) === marketName(item));
+    const queries = listingQueries(html);
+    if (!queries) return 'unverified';
+    const listed = listingData(queries, 'description', marketName(item));
+    return isMarketable(listed) && listed.classid === item.classid && marketName(listed) === marketName(item);
   } catch (error) {
     if (error?.status === 404) return false;
     return error?.status === 429 ? 'rate-limited' : 'unverified';
@@ -163,13 +161,14 @@ async function groupInventory(assets, descriptions, request) {
       throw new MarketError('Steam returned an invalid inventory item.', 502);
     }
     const previous = groups.get(name);
+    const iconUrl = previous?.iconUrl ?? itemIcon(item);
     const total = (previous?.quantity ?? 0) + quantity;
     if (!Number.isSafeInteger(total)) throw new MarketError('Steam returned an invalid inventory quantity.', 502);
     const lockQuantities = previous?.lockQuantities ?? new Map();
     if (tradeLocked) lockQuantities.set(unlockAt, (lockQuantities.get(unlockAt) ?? 0) + quantity);
     const lockedQuantity = (previous?.lockedQuantity ?? 0) + (tradeLocked ? quantity : 0);
     groups.set(name, { name, quantity: total, marketable: marketable || Boolean(previous?.marketable),
-      tradeLocked: lockedQuantity > 0, lockedQuantity, lockQuantities });
+      tradeLocked: lockedQuantity > 0, lockedQuantity, lockQuantities, ...(iconUrl && { iconUrl }) });
   }
   const items = [...groups.values()].map(({ lockQuantities, ...group }) => ({
     ...group,

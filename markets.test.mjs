@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { dmarketQuoteBatches, parseDmarketTargets, parseSteam, steamQuote } from './markets.mjs';
+import { dmarketQuoteBatches, parseDmarketTargets, parseSteam, setSteamRequestInterval, steamListingQuote, steamQuote } from './markets.mjs';
 import { planTargetSale } from './target-ladder.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
 
@@ -123,4 +123,55 @@ test('DMarket keeps earlier batches and valid quotes when another page or quote 
   assert.deepEqual(third.quotes.get(names[100]), { ask: 2, bid: null });
   assert.equal(third.quotes.has(names[101]), false);
   assert.match(third.errors.get(names[101]), /invalid price/);
+});
+
+test('Steam listing supplies the matching thumbnail and prices in one request, with order book fallback', async t => {
+  const name = 'Fixture Skin';
+  const book = { cBuyOrders: 2, cSellOrders: 1, amtMinSellOrder: 125, amtMaxBuyOrder: 90, eCurrency: 1 };
+  const description = { appid: 252490, market_hash_name: name, icon_url: 'Fixture_1-a' };
+  const query = (type, title, data) => ({ queryKey: ['market', type, 252490, title], state: { data } });
+  const html = queries => {
+    const state = { renderContext: { queryData: JSON.stringify({ queries }) } };
+    return `<script type="application/json" id="valve-ssr-data">${JSON.stringify(state)}</script>`;
+  };
+  let page = html([
+    query('description', 'Another Skin', { ...description, icon_url: 'wrong' }),
+    query('description', name, description), query('orderbook', name, book),
+  ]);
+  const requests = [];
+  setSteamRequestInterval(0);
+  t.after(() => setSteamRequestInterval(5000));
+  t.mock.method(globalThis, 'fetch', async input => {
+    requests.push(new URL(input).pathname);
+    if (requests.at(-1) === '/market/orderbook') return Response.json({ data: { success: true, data: book } });
+    return page === null ? new Response(null, { status: 404 }) : new Response(page);
+  });
+  const listing = await steamListingQuote(name);
+  assert.equal(listing.iconUrl, 'https://community.steamstatic.com/economy/image/Fixture_1-a/96fx96f');
+  const price = await steamQuote(name, undefined, undefined, listing.quote);
+  assert.equal(price.ask, 1.25);
+  assert.equal(price.bid, 0.9);
+  assert.deepEqual(requests, ['/market/listings/252490/Fixture%20Skin']);
+  const wrongDescription = { ...description, market_hash_name: 'Other Skin' };
+  for (page of [null, 'invalid listing', html([query('description', name, wrongDescription), query('orderbook', 'Other Skin', book)])]) {
+    const missing = await steamListingQuote(name);
+    assert.equal(missing.iconUrl, undefined);
+    assert.equal(missing.quote, undefined);
+    assert.equal((await steamQuote(name, undefined, undefined, missing.quote)).bid, 0.9);
+    assert.equal(requests.at(-1), '/market/orderbook');
+  }
+  page = html([query('description', name, description), query('orderbook', name, { ...book, cBuyOrders: -1 })]);
+  assert.deepEqual(await steamListingQuote(name), { iconUrl: listing.iconUrl });
+});
+
+test('Steam listing propagates cancellation and rate limiting', async t => {
+  setSteamRequestInterval(0);
+  t.after(() => setSteamRequestInterval(5000));
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
+  const signal = AbortSignal.abort();
+  await assert.rejects(steamListingQuote('Fixture', undefined, signal), { name: 'AbortError' });
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(steamListingQuote('Fixture'), { status: 429 });
+  await assert.rejects(steamQuote('Fixture'), { status: 429 });
+  assert.equal(fetch.mock.callCount(), 1);
 });

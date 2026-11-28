@@ -26,6 +26,8 @@ Open [http://127.0.0.1:4180](http://127.0.0.1:4180/) in your browser. On Windows
 
 Click **Add skin**, enter the exact name from SCM, then click **Refresh prices**. Use **Edit** on a skin's row to update or remove it.
 
+Click a column heading to sort the watchlist. On smaller screens each skin has its own price card. Open **Sort & filter** to change the order or show only qualifying skins. The **Price guide** explains asks, bids, highlights and the instant-sell estimate.
+
 To clear all saved skins, quantities, and entry prices, open **Settings**, click **Reset watchlist**, and confirm. This also stops the current price refresh and clears its cached quotes.
 
 If DMarket can’t refresh a skin’s price, the dashboard keeps any previous quote and marks it as stale. Prices for the skins that refreshed successfully still update.
@@ -58,6 +60,8 @@ If Steam returns HTTP 429, it’s rate limiting your requests. Try a longer dela
 Your watchlist is stored locally in `~/.rust-skin-dashboard/watchlist.json`. Set `RUST_WATCHLIST_PATH` to use a different file outside the project folder. Run one server per watchlist file.
 
 Price lookups send skin names to Steam and DMarket. Entry prices and quantities stay local. Steam prices returned in another currency are converted to USD using [Frankfurter reference rates](https://frankfurter.dev/). You don't need an account or an API key to use the tool.
+
+The first time you view a skin's icon in the watchlist or inventory preview, the tracker downloads the Steam thumbnail to `cache/skin-icons/` in the project folder. Both views reuse that file, even after a restart or when Steam is offline. Git ignores the downloaded icons.
 
 Inventory lookup sends the supplied profile identifier to Steam. The local watchlist saves the skin names, quantities, and trade-lock details you choose to add or update.
 

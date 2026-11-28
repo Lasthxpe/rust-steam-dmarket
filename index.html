@@ -3,104 +3,160 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101512">
   <title>Steam / DMarket Tracker</title>
+  <link rel="icon" href="/art/market-crate.webp" type="image/webp">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#watchlist">Skip to watchlist</a>
-  <main id="dashboard">
-    <header class="top">
-      <div>
-        <p class="eyebrow">RUST</p>
-        <h1>Steam / DMarket Tracker</h1>
+  <a class="skip-link" id="skip-main" href="#watchlist">Skip to watchlist</a>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <span class="brand"><span class="brand-mark" aria-hidden="true"></span>RUST</span>
+      <nav aria-label="Main navigation">
+        <a href="#" id="nav-watchlist" aria-current="page">Watchlist</a>
+        <a href="#settings" id="open-settings">Settings</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="dashboard" class="page">
+    <section class="overview" aria-labelledby="dashboard-title">
+      <div class="hero">
+        <div class="hero-copy">
+          <h1 id="dashboard-title" tabindex="-1">Steam <span>/</span> DMarket Tracker</h1>
+          <p>Compare Rust skin prices across both markets in USD.</p>
+        </div>
       </div>
-      <div class="refresh-controls">
-        <button type="button" id="refresh" class="primary">Refresh prices</button>
-        <a href="#settings" id="open-settings" class="secondary">Settings</a>
-      </div>
-    </header>
-    <p class="status" id="status" role="status">Loading your watchlist…</p>
-    <p class="status dashboard-refresh-status" id="dashboard-refresh-status" role="status" hidden></p>
-    <section aria-label="Portfolio summary" class="summary">
-      <div><span>Open skins</span><strong id="holdings">—</strong></div>
-      <div><span>Open units</span><strong id="units">—</strong></div>
-      <div><span>Open entry cost · USD</span><strong id="cost">—</strong><small id="coverage"></small></div>
+      <dl class="summary" aria-label="Your holdings">
+        <div><dt>Skins owned</dt><dd id="holdings">—</dd></div>
+        <div><dt>Units owned</dt><dd id="units">—</dd></div>
+        <div><dt>Entry cost</dt><dd id="cost">—</dd><dd id="coverage"></dd></div>
+      </dl>
     </section>
-    <p class="target-message" id="target-message" role="status" hidden></p>
-    <section class="panel" id="watchlist" aria-labelledby="watchlist-heading">
-      <header class="panel-heading"><h2 id="watchlist-heading">Watchlist</h2></header>
-      <div class="toolbar">
-        <div class="watchlist-actions">
-          <button id="add-skin" type="button" class="primary">Add skin</button>
-          <button id="open-inventory" type="button" class="secondary">Import Steam inventory</button>
-        </div>
-        <div class="watchlist-filters">
-          <button id="toggle-highlighting" type="button" class="secondary" aria-pressed="true">Highlight qualifying skins</button>
-          <button id="highlighted-only" type="button" class="secondary" aria-pressed="false">Highlighted only</button>
-        </div>
-        <label class="search">Search skins <input id="search" type="search" placeholder="Find a skin" autocomplete="off"></label>
+
+    <section class="panel watchlist" id="watchlist" aria-labelledby="watchlist-heading" tabindex="-1">
+      <div class="watchlist-heading"><h2 id="watchlist-heading">Watchlist</h2><span class="count" id="visible-count"></span></div>
+      <div class="watchlist-actions">
+        <button id="open-inventory" type="button" class="secondary has-icon import-button">Import Steam inventory</button>
+        <button id="add-skin" type="button" class="primary has-icon add-button">Add skin</button>
       </div>
-      <div class="scroll" tabindex="0" aria-label="Scrollable skin prices">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col" data-sort="name"><button type="button">Skin</button></th>
-              <th scope="col" data-sort="ask"><button type="button">Steam ask <small>Lowest sell · USD</small></button></th>
-              <th scope="col" data-sort="bid"><button type="button">Steam bid <small>Highest buy · USD</small></button></th>
-              <th scope="col" data-sort="dmarket"><button type="button">DMarket ask <small>USD</small></button></th>
-              <th scope="col" data-sort="target"><button type="button">DMarket target <small>Highest bid · USD</small></button></th>
-              <th scope="col" data-sort="usd"><button type="button">Entry / unit <small>USD</small></button></th>
-              <th scope="col" data-sort="open"><button type="button">Open qty</button></th>
-              <th scope="col" data-sort="targetSale"><button type="button">DMarket instant sell <small>Units filled · Gross USD</small></button></th>
+      <div class="refresh-row">
+        <button type="button" id="refresh" class="quiet has-icon refresh-button" disabled>Refresh prices</button>
+        <div class="refresh-text">
+          <p id="status" role="status">Loading your watchlist…</p>
+          <p id="dashboard-refresh-status" role="status" hidden></p>
+          <p id="target-message" role="status" hidden></p>
+        </div>
+      </div>
+      <div id="watchlist-tools" hidden>
+        <div class="toolbar">
+          <label class="search"><span class="sr-only">Search skins</span><input id="search" type="search" placeholder="Search skins" autocomplete="off"></label>
+          <button type="button" id="view-options" class="secondary" aria-controls="view-options-panel" aria-expanded="false">Sort &amp; filter</button>
+          <div id="view-options-panel">
+            <div class="watchlist-filters">
+              <button id="toggle-highlighting" type="button" class="toggle" aria-pressed="true">Highlight qualifying skins</button>
+              <button id="highlighted-only" type="button" class="filter-button" aria-pressed="false">Highlighted only</button>
+            </div>
+            <div class="mobile-sort">
+              <label for="sort-column">Sort by</label>
+              <select id="sort-column">
+                <option value="name">Skin name</option><option value="ask">Steam ask</option><option value="bid">Steam bid</option>
+                <option value="dmarket">DMarket ask</option><option value="target">DMarket target</option>
+                <option value="usd">Entry / unit</option><option value="open">Open qty</option><option value="targetSale">DMarket instant sell</option>
+              </select>
+              <button id="sort-direction" type="button" class="quiet">A to Z</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="watchlist-empty" class="empty-state" hidden>
+        <span class="collection-mark" aria-hidden="true"></span>
+        <h3>Start your watchlist</h3>
+        <p>Add a skin by name or import your public Steam inventory.</p>
+      </div>
+      <div id="watchlist-no-results" class="empty-state" hidden>
+        <h3 id="no-results-text">No matching skins</h3>
+        <button type="button" id="clear-filters" class="secondary">Clear filters</button>
+      </div>
+      <div id="price-table" class="price-table" hidden>
+        <table role="table" aria-labelledby="watchlist-heading">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader" data-sort="name"><button type="button">Skin</button></th>
+              <th scope="col" role="columnheader" data-sort="ask"><button type="button">Steam ask <small>Lowest listing</small></button></th>
+              <th scope="col" role="columnheader" data-sort="bid"><button type="button">Steam bid <small>Highest buy order</small></button></th>
+              <th scope="col" role="columnheader" data-sort="dmarket"><button type="button">DMarket ask <small>Lowest listing</small></button></th>
+              <th scope="col" role="columnheader" data-sort="target"><button type="button">DMarket target <small>Highest buy order</small></button></th>
+              <th scope="col" role="columnheader" data-sort="usd"><button type="button">Entry / unit <small>Price paid</small></button></th>
+              <th scope="col" role="columnheader" data-sort="open"><button type="button">Open qty <small>Units owned</small></button></th>
+              <th scope="col" role="columnheader" data-sort="targetSale"><button type="button">DMarket instant sell <small>Units filled · Before fees</small></button></th>
             </tr>
           </thead>
-          <tbody id="prices"></tbody>
+          <tbody id="prices" role="rowgroup"></tbody>
         </table>
       </div>
+      <details class="price-guide">
+        <summary>Price guide</summary>
+        <dl>
+          <div><dt>Ask and bid</dt><dd>An ask is the lowest price a seller lists. A bid is the highest price a buyer offers. DMarket calls a bid a target.</dd></div>
+          <div><dt>Qualifying skins</dt><dd>A skin qualifies when its DMarket target reaches at least 75% of its Steam ask. You can highlight it even without an entry price.</dd></div>
+          <div><dt>DMarket instant sell</dt><dd>The estimate fills your unlocked units against available buy orders, highest first. It shows how many would sell and the total before fees.</dd></div>
+        </dl>
+      </details>
     </section>
-    <footer class="dashboard-credit">Made by <a href="https://github.com/Lasthxpe" target="_blank" rel="noopener noreferrer">Lasthxpe</a></footer>
   </main>
-  <main id="settings" class="settings-page" aria-labelledby="settings-title" hidden>
-    <header class="top">
+
+  <main id="settings" class="page settings-page" aria-labelledby="settings-title" hidden>
+    <header class="page-title">
       <h1 id="settings-title" tabindex="-1">Settings</h1>
-      <a href="#" class="secondary">Back to dashboard</a>
+      <p>Choose how often prices update and when you get notified.</p>
     </header>
+    <section class="panel settings-panel" aria-labelledby="watch-settings-title">
+      <h2 id="watch-settings-title">Refresh and alerts</h2>
+      <div class="setting-row">
+        <div><h3>Auto refresh</h3><p id="auto-help">Refresh prices while this tab is open. The timer starts after each refresh finishes.</p></div>
+        <button type="button" id="auto-refresh" class="toggle switch-only" aria-describedby="auto-help" aria-pressed="false"><span class="sr-only">Auto refresh</span></button>
+      </div>
+      <form id="auto-refresh-interval-form" class="setting-row">
+        <div><label for="auto-refresh-minutes">Auto refresh interval</label><p id="interval-help">Minutes between refreshes. The default is 10.</p></div>
+        <div class="setting-controls">
+          <input id="auto-refresh-minutes" type="number" min="1" step="any" value="10" required aria-describedby="interval-help" aria-label="Auto refresh interval in minutes">
+          <button type="submit" class="secondary">Save interval</button>
+        </div>
+        <p class="setting-status" id="auto-refresh-interval-status" role="status" hidden></p>
+      </form>
+      <div class="setting-row">
+        <div><h3>Browser alerts</h3><p id="alerts-help">Get a notification when another skin starts qualifying after a price refresh.</p></div>
+        <button type="button" id="browser-alerts" class="toggle switch-only" aria-describedby="alerts-help" aria-pressed="false"><span class="sr-only">Browser alerts</span></button>
+      </div>
+      <p class="setting-status" id="watch-status" role="status" hidden></p>
+    </section>
     <section class="panel settings-panel" aria-labelledby="steam-settings-title">
       <h2 id="steam-settings-title">Steam requests</h2>
-      <form id="steam-delay-form">
-        <label for="steam-delay">Time between Steam requests (seconds)</label>
-        <small id="steam-delay-help">Defaults to 5 seconds. The minimum is 4 seconds to stay within 15 requests per minute.</small>
+      <form id="steam-delay-form" class="setting-row">
+        <div>
+          <label for="steam-delay">Delay between requests</label>
+          <p id="steam-delay-help">The default is 5 seconds. The minimum is 4. Try a longer delay if Steam limits your requests.</p>
+        </div>
         <div class="setting-controls">
-          <input id="steam-delay" type="number" min="4" max="2147483.647" step="0.001"
-            required aria-describedby="steam-delay-help steam-delay-status" disabled>
-          <button id="save-steam-delay" type="submit" class="primary" disabled>Save delay</button>
+          <input id="steam-delay" type="number" min="4" max="2147483.647" step="0.001" required aria-label="Delay between Steam requests in seconds" aria-describedby="steam-delay-help steam-delay-status" disabled>
+          <button id="save-steam-delay" type="submit" class="secondary" disabled>Save delay</button>
         </div>
         <p class="setting-status" id="steam-delay-status" role="status">Loading saved delay…</p>
       </form>
     </section>
-    <section class="panel settings-panel" aria-labelledby="watch-settings-title">
-      <h2 id="watch-settings-title">Refresh and alerts</h2>
-      <div class="setting-controls">
-        <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh</button>
-        <button type="button" class="secondary" id="browser-alerts" aria-pressed="false">Browser alerts</button>
-      </div>
-      <p class="setting-status" id="watch-status" role="status" hidden></p>
-      <form id="auto-refresh-interval-form">
-        <label for="auto-refresh-minutes">Auto refresh interval (minutes)</label>
-        <div class="setting-controls">
-          <input id="auto-refresh-minutes" type="number" min="1" step="any" value="10" required>
-          <button type="submit" class="primary">Save interval</button>
-        </div>
-        <p class="setting-status" id="auto-refresh-interval-status" role="status" hidden></p>
-      </form>
-    </section>
     <section class="panel settings-panel" aria-labelledby="watchlist-settings-title">
       <h2 id="watchlist-settings-title">Watchlist</h2>
-      <button id="open-reset-watchlist" type="button" class="remove-action">Reset watchlist</button>
+      <div class="setting-row">
+        <div><h3>Reset watchlist</h3><p>Remove all saved skins, quantities, entry prices and cached quotes.</p></div>
+        <button id="open-reset-watchlist" type="button" class="remove-action">Reset watchlist</button>
+      </div>
       <p class="setting-status" id="reset-watchlist-status" role="status" hidden></p>
     </section>
   </main>
+  <footer class="dashboard-credit"><span>Made by <a href="https://github.com/Lasthxpe" target="_blank" rel="noopener noreferrer">Lasthxpe</a></span></footer>
   <dialog id="reset-watchlist-dialog" aria-labelledby="reset-watchlist-title" aria-describedby="reset-watchlist-description">
     <h2 id="reset-watchlist-title">Reset watchlist?</h2>
     <p id="reset-watchlist-description">This permanently removes all skins, quantities, and entry prices from your watchlist.</p>
@@ -145,14 +201,14 @@
   <dialog id="inventory-dialog" aria-labelledby="inventory-title">
     <h2 id="inventory-title">Import Steam inventory</h2>
     <form id="inventory-form" method="dialog" autocomplete="off">
-      <label for="inventory-profile">SteamID64 or Steam Community profile URL</label>
+      <label for="inventory-profile">Steam profile link or 17-digit Steam ID</label>
       <input id="inventory-profile" type="text" required maxlength="500" spellcheck="false"
-        autocapitalize="none" aria-describedby="inventory-help">
-      <small id="inventory-help">Your Steam inventory must be public. Your profile identifier is used to look up the inventory.</small>
+        autocapitalize="none" placeholder="https://steamcommunity.com/id/…" aria-describedby="inventory-help">
+      <small id="inventory-help">Your Rust inventory must be public. You can review the skins and choose quantities before adding them.</small>
       <div class="inventory-preview-actions">
-        <button id="inventory-preview-button" type="submit" class="secondary">Load inventory</button>
+        <button id="inventory-preview-button" type="submit" class="primary">Load inventory</button>
       </div>
-      <p class="inventory-result" id="inventory-loading" role="status" hidden>Loading from Steam. Extra pages and trade-lock checks can take several requests.</p>
+      <p class="inventory-result" id="inventory-loading" role="status" hidden>Loading from Steam. Large inventories and trade-lock checks may take a moment. You can close this window while it loads.</p>
     </form>
     <p id="inventory-error" class="form-error" role="alert" hidden></p>
     <div id="inventory-preview" hidden>

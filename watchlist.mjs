@@ -3,6 +3,9 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DEFAULT_STEAM_REQUEST_INTERVAL_MS, isSteamRequestInterval } from './settings.mjs';
 import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
+import { isItemIconUrl } from './steam-listing.mjs';
+
+const iconFields = url => isItemIconUrl(url) ? { iconUrl: url } : {};
 
 export class WatchlistError extends Error {
   constructor(message, status) {
@@ -84,7 +87,7 @@ async function readWatchlist(path) {
           ids.has(row.id) || names.has(item.name)) throw new Error('Invalid watchlist row');
       ids.add(row.id);
       names.add(item.name);
-      return withTradeLocks({ id: row.id, ...item }, validateTradeLocks(row.tradeLocks, item.open));
+      return withTradeLocks({ id: row.id, ...item, ...iconFields(row.iconUrl) }, validateTradeLocks(row.tradeLocks, item.open));
     });
     const steamRequestIntervalMs = data.steamRequestIntervalMs ?? DEFAULT_STEAM_REQUEST_INTERVAL_MS;
     if (!isSteamRequestInterval(steamRequestIntervalMs)) throw new Error('Invalid Steam request delay');
@@ -146,7 +149,8 @@ export async function openWatchlist(path) {
       const locks = previous?.name === fields.name
         ? takeTradeLocks(activeTradeLocks(previous.tradeLocks).reverse(), fields.open).reverse()
         : [];
-      const item = withTradeLocks({ id: id ?? randomUUID(), ...fields }, locks);
+      const icon = previous?.name === fields.name ? iconFields(previous.iconUrl) : {};
+      const item = withTradeLocks({ id: id ?? randomUUID(), ...fields, ...icon }, locks);
       const next = index < 0 ? [...current, item] : current.with(index, item);
       return [next, item];
     });
@@ -162,12 +166,18 @@ export async function openWatchlist(path) {
       ]);
     },
     add: input => upsert(null, input),
+    saveIcon: (id, name, iconUrl) => commitRows(current => {
+      const index = current.findIndex(row => row.id === id && row.name === name);
+      if (index < 0 || current[index].iconUrl || !isItemIconUrl(iconUrl)) return [current];
+      return [current.with(index, Object.freeze({ ...current[index], iconUrl }))];
+    }),
     import: input => {
       if (!Array.isArray(input)) throw new WatchlistError('Provide inventory items to add.', 400);
       const items = input.map(item => {
         const fields = validate({ name: item?.name, quantity: item?.quantity, entryPrice: null });
         if (fields.open === 0) throw new WatchlistError('Imported items need a positive quantity.', 400);
-        return withTradeLocks(fields, tradeLocksForImport(inventoryTradeLocks(item, fields.open), fields.open));
+        return withTradeLocks({ ...fields, ...iconFields(item.iconUrl) },
+          tradeLocksForImport(inventoryTradeLocks(item, fields.open), fields.open));
       });
       return commitRows(current => {
         const known = new Set(current.map(row => row.name));

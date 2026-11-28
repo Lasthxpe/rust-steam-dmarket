@@ -83,6 +83,17 @@ test('marketable items that Steam marks nontradable have no assumed unlock date'
   assert.deepEqual(rows[0].tradeLocks, [{ quantity: 2, unlockAt: null }]);
 });
 
+test('inventory uses official image keys and drops other URL formats without losing the item', async () => {
+  const { items } = await steamInventory(id, async () => page([asset('1', '1', '2'), asset('2', '2', '1')], {
+    descriptions: [
+      { classid: '1', marketable: 1, market_hash_name: 'Valid', icon_url: 'Fixture_1' },
+      { classid: '2', marketable: 1, market_hash_name: 'Other', icon_url: 'https://example.invalid/icon' },
+    ],
+  }));
+  assert.equal(items[0].iconUrl, 'https://community.steamstatic.com/economy/image/Fixture_1/96fx96f');
+  assert.equal(items[1].iconUrl, undefined);
+});
+
 test('failed optional trade-lock checks keep confirmed quantities and stop extra requests on 429', async () => {
   const candidate = { tradable: 0, marketable: 0, market_tradable_restriction: 7, market_marketable_restriction: 7 };
   const descriptions = [
