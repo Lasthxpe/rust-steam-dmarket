@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Rust Skin Dashboard</title>
+  <title>Steam / DMarket Tracker</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -12,8 +12,8 @@
   <main id="dashboard">
     <header class="top">
       <div>
-        <p class="eyebrow">RUST / COMMUNITY MARKET</p>
-        <h1>Skin Dashboard</h1>
+        <p class="eyebrow">RUST</p>
+        <h1>Steam / DMarket Tracker</h1>
       </div>
       <div class="refresh-controls">
         <button type="button" id="refresh" class="primary">Refresh prices</button>
@@ -58,6 +58,7 @@
         </table>
       </div>
     </section>
+    <footer class="dashboard-credit">Made by <a href="https://github.com/Lasthxpe" target="_blank" rel="noopener noreferrer">Lasthxpe</a></footer>
   </main>
   <main id="settings" class="settings-page" aria-labelledby="settings-title" hidden>
     <header class="top">
@@ -85,7 +86,21 @@
       </div>
       <p class="setting-status" id="watch-status" role="status" hidden></p>
     </section>
+    <section class="panel settings-panel" aria-labelledby="watchlist-settings-title">
+      <h2 id="watchlist-settings-title">Watchlist</h2>
+      <button id="open-reset-watchlist" type="button" class="remove-action">Reset watchlist</button>
+      <p class="setting-status" id="reset-watchlist-status" role="status" hidden></p>
+    </section>
   </main>
+  <dialog id="reset-watchlist-dialog" aria-labelledby="reset-watchlist-title" aria-describedby="reset-watchlist-description">
+    <h2 id="reset-watchlist-title">Reset watchlist?</h2>
+    <p id="reset-watchlist-description">This permanently removes all skins, quantities, and entry prices from your watchlist.</p>
+    <p class="form-error" id="reset-watchlist-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="cancel-reset-watchlist" type="button" class="secondary" autofocus>Cancel</button>
+      <button id="confirm-reset-watchlist" type="button" class="remove-action">Reset watchlist</button>
+    </div>
+  </dialog>
   <dialog id="skin-dialog" aria-labelledby="skin-dialog-title">
     <h2 id="skin-dialog-title">Add skin</h2>
     <p id="skin-form-error" class="form-error" role="alert" hidden></p>
@@ -128,15 +143,18 @@
       <div class="inventory-preview-actions">
         <button id="inventory-preview-button" type="submit" class="secondary">Load inventory</button>
       </div>
+      <p class="inventory-result" id="inventory-loading" role="status" hidden>Loading from Steam. Extra pages and trade-lock checks can take several requests.</p>
     </form>
     <p id="inventory-error" class="form-error" role="alert" hidden></p>
     <div id="inventory-preview" hidden>
       <p id="inventory-summary" role="status" tabindex="-1"></p>
+      <p id="inventory-warning" class="inventory-result" role="status" hidden></p>
       <ul id="inventory-items" aria-label="Rust inventory items" tabindex="0"></ul>
     </div>
     <p id="inventory-result" class="inventory-result" role="status" tabindex="-1" hidden></p>
     <div class="dialog-actions">
       <button id="inventory-close" type="button" class="secondary">Close</button>
+      <button id="inventory-update-locks" type="button" class="secondary" hidden disabled>Update trade locks</button>
       <button id="inventory-add" type="button" class="primary" hidden disabled>Add all</button>
     </div>
   </dialog>

@@ -29,7 +29,10 @@ export class MarketError extends Error {
 }
 
 async function marketFetch(url, label, options = {}) {
-  const response = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(12_000) }).catch(() => {
+  const timeout = AbortSignal.timeout(12_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const response = await fetch(url, { ...options, redirect: 'error', signal }).catch(() => {
+    options.signal?.throwIfAborted();
     throw new MarketError(`${label} could not be reached.`);
   });
   if ([401, 403].includes(response.status) && label === 'DMarket') {
@@ -66,22 +69,32 @@ export function parseSteam(payload, now = new Date()) {
   return { ask, bid, currency, at: now.toISOString() };
 }
 
-export async function steamFetch(url, options) {
+export async function steamFetch(url, options, waitForInventory) {
+  const refreshSignal = options?.signal;
   // Reserve each request at dispatch, including the first one in a later refresh.
   while (!steamRateLimited()) {
+    refreshSignal?.throwIfAborted();
+    const inventory = waitForInventory?.();
+    if (inventory) {
+      await inventory;
+      continue;
+    }
     const now = performance.now();
     const remaining = Math.ceil(steamRequestIntervalMs - (now - lastSteamRequestAt));
     if (remaining <= 0) {
       lastSteamRequestAt = now;
       break;
     }
-    const { signal } = intervalChange;
+    const pacingSignal = intervalChange.signal;
+    const signal = refreshSignal ? AbortSignal.any([refreshSignal, pacingSignal]) : pacingSignal;
     try {
       await delay(remaining, undefined, { signal });
     } catch (error) {
-      if (!signal.aborted) throw error;
+      refreshSignal?.throwIfAborted();
+      if (!pacingSignal.aborted) throw error;
     }
   }
+  refreshSignal?.throwIfAborted();
   if (steamRateLimited()) throw new MarketError('Steam is rate limiting requests. Try again in a few minutes.', 429);
   try {
     return await marketFetch(url, 'Steam', options);
@@ -91,12 +104,13 @@ export async function steamFetch(url, options) {
   }
 }
 
-export async function steamQuote(name) {
+export async function steamQuote(name, waitForInventory, signal) {
   const url = new URL('https://steamcommunity.com/market/orderbook');
   url.search = new URLSearchParams({ q: 'Load', qp: JSON.stringify([STEAM_APP, name]) });
   const response = await steamFetch(url, {
     headers: { 'x-valve-request-type': 'queryAction' },
-  });
+    signal,
+  }, waitForInventory);
   const quote = parseSteam(await response.json());
   if (quote.ask === null && quote.bid === null) return { ...quote, currency: 'USD' };
   const { rate, date } = await usdRate(quote.currency).catch(() => {
@@ -108,36 +122,57 @@ export async function steamQuote(name) {
   };
 }
 
-export async function dmarketQuotes(names) {
-  const results = new Map(names.map(name => [name, { ask: null, bid: null }]));
+async function readDmarketBatch(titles, signal) {
+  const quotes = new Map(titles.map(name => [name, { ask: null, bid: null }]));
+  const errors = new Map();
+  let cursor = '';
+  const seen = new Set();
+  do {
+    signal?.throwIfAborted();
+    const body = JSON.stringify({ filter: { game: 'rust', titles }, limit: '50', ...(cursor && { cursor }) });
+    const response = await marketFetch(`https://api.dmarket.com${DMARKET_PATH}`, 'DMarket', {
+      method: 'POST', body, signal,
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const data = await response.json();
+    if (!Array.isArray(data?.aggregatedPrices)) {
+      throw new MarketError('DMarket returned an unrecognized price response.');
+    }
+    for (const row of data.aggregatedPrices) {
+      if (!quotes.has(row?.title)) continue;
+      try {
+        quotes.set(row.title, { ask: dmarketPrice(row.offerBestPrice), bid: dmarketPrice(row.orderBestPrice) });
+        errors.delete(row.title);
+      } catch (error) {
+        if (!(error instanceof MarketError)) throw error;
+        errors.set(row.title, error.message);
+      }
+    }
+    cursor = data.nextCursor;
+    if (cursor != null && typeof cursor !== 'string') throw new MarketError('DMarket returned an invalid page cursor.');
+    if (cursor && seen.has(cursor)) throw new MarketError('DMarket repeated a page of results.');
+    seen.add(cursor);
+  } while (cursor);
+  for (const name of errors.keys()) quotes.delete(name);
+  return { quotes, errors };
+}
+
+export async function* dmarketQuoteBatches(names, signal) {
   for (let from = 0; from < names.length; from += 50) {
     const titles = names.slice(from, from + 50);
-    const requested = new Set(titles);
-    let cursor = '';
-    const seen = new Set();
-    do {
-      const body = JSON.stringify({ filter: { game: 'rust', titles }, limit: '50', ...(cursor && { cursor }) });
-      const response = await marketFetch(`https://api.dmarket.com${DMARKET_PATH}`, 'DMarket', {
-        method: 'POST', body,
-        headers: { 'Content-Type': 'application/json' },
-      });
-      const data = await response.json();
-      if (!Array.isArray(data.aggregatedPrices)) {
-        throw new MarketError('DMarket returned an unrecognized price response.');
-      }
-      for (const row of data.aggregatedPrices) {
-        if (!requested.has(row.title)) continue;
-        results.set(row.title, { ask: dmarketPrice(row.offerBestPrice), bid: dmarketPrice(row.orderBestPrice) });
-      }
-      cursor = data.nextCursor;
-      if (cursor != null && typeof cursor !== 'string') {
-        throw new MarketError('DMarket returned an invalid page cursor.');
-      }
-      if (cursor && seen.has(cursor)) throw new MarketError('DMarket repeated a page of results.');
-      seen.add(cursor);
-    } while (cursor);
+    try {
+      const batch = await readDmarketBatch(titles, signal);
+      signal?.throwIfAborted();
+      yield batch;
+    } catch (error) {
+      signal?.throwIfAborted();
+      const stop = [401, 403, 429].includes(error?.status);
+      const affected = stop ? names.slice(from) : titles;
+      const reason = error instanceof MarketError ? error.message : 'DMarket returned an unreadable price response.';
+      yield { quotes: new Map(), errors: new Map(affected.map(name => [name, reason])) };
+      if (stop) return;
+    }
   }
-  return results;
 }
 
 function dmarketPrice(money) {
@@ -182,9 +217,9 @@ export function parseDmarketTargets(payload) {
     at: new Date(updatedAt).toISOString() };
 }
 
-export async function dmarketTargets(name) {
+export async function dmarketTargets(name, signal) {
   const url = new URL(TARGET_DEPTH_URL);
   url.search = new URLSearchParams({ title: name, gameId: 'rust' });
-  const response = await marketFetch(url, 'DMarket targets');
+  const response = await marketFetch(url, 'DMarket targets', { signal });
   return parseDmarketTargets(await response.json());
 }

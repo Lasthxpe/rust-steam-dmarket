@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openWatchlist } from './watchlist.mjs';
+import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'rust-watchlist-test-'));
@@ -73,4 +74,47 @@ test('bulk inventory import is atomic and leaves existing holdings and prices in
   assert.deepEqual(stored, existing);
   assert.equal(added.open, 2);
   assert.equal(added.entryPrice, null);
+});
+
+test('reset clears all watchlist rows and keeps the saved Steam delay', async t => {
+  const path = await fixture(t);
+  const store = await openWatchlist(path);
+  await store.setSteamRequestInterval(6000);
+  await Promise.all([
+    store.add({ name: 'First skin', quantity: 3, entryPrice: 1.29 }),
+    store.add({ name: 'Second skin' }),
+    store.reset(),
+  ]);
+  await store.reset();
+  assert.deepEqual(store.items(), []);
+  const reopened = await openWatchlist(path);
+  assert.deepEqual(reopened.items(), []);
+  assert.equal(reopened.steamRequestInterval(), 6000);
+});
+
+test('inventory import saves selected trade locks, and rechecking keeps holdings and entry prices', async t => {
+  const path = await fixture(t);
+  const store = await openWatchlist(path);
+  const unlockAt = Date.now() + 60_000;
+  const tradeLocks = [{ quantity: 2, unlockAt: null }, { quantity: 2, unlockAt }];
+  const inventory = { inventoryQuantity: 6, tradeLocks };
+  await store.import([
+    { ...inventory, name: 'Partial', quantity: 3 },
+    { ...inventory, name: 'Full', quantity: 6 },
+  ]);
+  const [partial, full] = (await openWatchlist(path)).items();
+  assert.deepEqual(partial.tradeLocks, [{ quantity: 1, unlockAt }]);
+  assert.equal(lockedUnits(activeTradeLocks(full.tradeLocks, unlockAt - 1)), 4);
+  assert.equal(lockedUnits(activeTradeLocks(full.tradeLocks, unlockAt)), 2);
+
+  const edited = await store.update(full.id, { name: full.name, quantity: 1, entryPrice: 1.5 });
+  assert.deepEqual(edited.tradeLocks, [{ quantity: 1, unlockAt: null }]);
+  assert.deepEqual(await store.updateTradeLocks([
+    { name: partial.name, inventoryQuantity: 2, tradeLocks: [] },
+    { name: full.name, inventoryQuantity: 6, tradeLocks: [] },
+  ]), { updated: 1, skipped: 1 });
+  assert.deepEqual((await openWatchlist(path)).items(), [
+    partial,
+    { id: full.id, name: full.name, open: 1, entryPrice: 1.5 },
+  ]);
 });

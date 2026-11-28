@@ -4,9 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openWatchlist, WatchlistError } from './watchlist.mjs';
-import { dmarketQuotes, MarketError, setSteamRequestInterval, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
+import { dmarketQuoteBatches, MarketError, setSteamRequestInterval, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
 import { steamInventory } from './steam-inventory.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
+import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
 
 const args = process.argv.slice(2);
 const dataPath = resolve(process.env.RUST_WATCHLIST_PATH ?? join(homedir(), '.rust-skin-dashboard', 'watchlist.json'));
@@ -25,46 +26,51 @@ const assets = new Map([
 const steam = new Map();
 const dmarket = new Map();
 const steamErrors = new Map();
+const dmarketErrors = new Map();
 const targets = createTargetTracker();
 let active = null;
 let startedAt = null;
-let dmarketError = '';
-let inventoryPending = false;
+let inventoryLookup = null;
 
 function marketError(error, fallback) {
   return error.name === 'Error' && 'status' in error ? error.message : fallback;
 }
 
-async function refreshDmarket(names) {
-  dmarketError = '';
-  try {
-    const quotes = await dmarketQuotes(names);
+async function refreshDmarket(names, signal) {
+  for await (const { quotes, errors } of dmarketQuoteBatches(names, signal)) {
+    if (signal.aborted) return;
     const at = new Date().toISOString();
-    for (const [name, quote] of quotes) dmarket.set(name, { ...quote, currency: 'USD', at });
-  } catch (error) {
-    dmarketError = marketError(error, 'DMarket returned an unreadable response.');
+    for (const [name, quote] of quotes) {
+      dmarket.set(name, { ...quote, currency: 'USD', at });
+      dmarketErrors.delete(name);
+    }
+    for (const [name, error] of errors) dmarketErrors.set(name, error);
   }
 }
 
-async function refreshSteam(names) {
+async function refreshSteam(names, signal, progress) {
   const queue = names.toSorted((left, right) =>
     (steam.get(left)?.at ?? '').localeCompare(steam.get(right)?.at ?? ''));
   for (const [index, name] of queue.entries()) {
+    if (signal.aborted) break;
     if (steamRateLimited()) {
       markSteamLimited(queue.slice(index));
       break;
     }
     try {
-      steam.set(name, await steamQuote(name));
+      const quote = await steamQuote(name, () => inventoryLookup, signal);
+      if (signal.aborted) break;
+      steam.set(name, quote);
       steamErrors.delete(name);
     } catch (error) {
+      if (signal.aborted) break;
       if (error.status === 429) {
         markSteamLimited(queue.slice(index));
         break;
       }
       steamErrors.set(name, marketError(error, 'Steam returned an unreadable response.'));
     }
-    active.completed += 1;
+    progress.completed += 1;
   }
 }
 
@@ -74,25 +80,49 @@ function markSteamLimited(names) {
 
 async function refresh() {
   if (active) return;
+  const rows = watchlist.items();
+  const names = rows.map(row => row.name);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const progress = { total: names.length, completed: 0 };
+  const job = { controller, progress };
   startedAt = new Date().toISOString();
-  active = { total: 0, completed: 0 };
+  active = job;
   try {
-    const rows = watchlist.items();
-    const names = rows.map(row => row.name);
-    active.total = names.length;
-    if (names.length) await Promise.all([refreshDmarket(names), refreshSteam(names), targets.refresh(rows)]);
+    if (!names.length) return;
+    const results = await Promise.allSettled([
+      refreshDmarket(names, signal), refreshSteam(names, signal, progress), targets.refresh(rows, signal),
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure && !signal.aborted) throw failure.reason;
   } finally {
-    active = null;
+    if (active === job) active = null;
   }
 }
 
+function resetRefresh() {
+  active?.controller.abort();
+  active = null;
+  startedAt = null;
+  steam.clear();
+  steamErrors.clear();
+  dmarket.clear();
+  dmarketErrors.clear();
+  targets.reset();
+}
+
 function snapshot() {
+  const now = Date.now();
   return {
-    rows: watchlist.items().map(row => ({ ...row, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
-      dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
-      target: targets.quote(row) })),
-    dmarketError, steamRateLimited: steamRateLimited(),
-    startedAt, active, targets: targets.status(), steamRequestIntervalMs: watchlist.steamRequestInterval(),
+    rows: watchlist.items().map(({ tradeLocks, ...row }) => {
+      const lockedQuantity = lockedUnits(activeTradeLocks(tradeLocks, now));
+      return { ...row, lockedQuantity, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
+        dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
+        dmarketError: dmarketErrors.get(row.name) ?? null,
+        target: targets.quote(row, lockedQuantity) };
+    }),
+    steamRateLimited: steamRateLimited(),
+    startedAt, active: active?.progress ?? null, targets: targets.status(), steamRequestIntervalMs: watchlist.steamRequestInterval(),
   };
 }
 
@@ -123,7 +153,12 @@ async function updateWatchlist(request, response, id) {
   if (request.headers.origin !== origin) return json(response, 403, { error: 'Edit the watchlist from the dashboard page.' });
   try {
     if (request.method === 'DELETE') {
-      await watchlist.remove(id);
+      if (id === null) {
+        await watchlist.reset();
+        resetRefresh();
+      } else {
+        await watchlist.remove(id);
+      }
       response.writeHead(204).end();
       return;
     }
@@ -152,15 +187,16 @@ async function updateSettings(request, response) {
 async function previewInventory(request, response) {
   try {
     const input = await readJson(request);
-    if (inventoryPending) return json(response, 409, { error: 'A Steam inventory lookup is already running.' });
-    inventoryPending = true;
-    try {
-      const items = await steamInventory(input?.profile);
-      const tracked = new Set(watchlist.items().map(row => row.name));
-      return json(response, 200, { items: items.map(item => ({ ...item, tracked: tracked.has(item.name) })) });
-    } finally {
-      inventoryPending = false;
-    }
+    if (inventoryLookup) return json(response, 409, { error: 'A Steam inventory lookup is already running.' });
+    const lookup = steamInventory(input?.profile).finally(() => { inventoryLookup = null; });
+    // A failed inventory lookup should still let price requests resume.
+    inventoryLookup = lookup.catch(() => {});
+    const { items, unverifiedCount, rateLimited } = await lookup;
+    const tracked = new Set(watchlist.items().map(row => row.name));
+    return json(response, 200, {
+      items: items.map(item => ({ ...item, tracked: tracked.has(item.name) })),
+      unverifiedCount, rateLimited,
+    });
   } catch (error) {
     if (error instanceof WatchlistError || error instanceof MarketError) {
       return json(response, error.status ?? 502, { error: error.message });
@@ -169,14 +205,17 @@ async function previewInventory(request, response) {
   }
 }
 
-async function importInventory(request, response) {
+async function saveInventory(request, response) {
+  const updatingLocks = request.method === 'PATCH';
   try {
     const input = await readJson(request, 2 * 1024 * 1024);
-    const result = await watchlist.import(input?.items);
+    const result = updatingLocks
+      ? await watchlist.updateTradeLocks(input?.items)
+      : await watchlist.import(input?.items);
     return json(response, 200, result);
   } catch (error) {
     if (error instanceof WatchlistError) return json(response, error.status, { error: error.message });
-    return json(response, 500, { error: 'Could not save the imported skins.' });
+    return json(response, 500, { error: updatingLocks ? 'Could not update trade locks.' : 'Could not save the imported skins.' });
   }
 }
 
@@ -190,9 +229,15 @@ const server = createServer(async (request, response) => {
   if (request.method === 'PATCH' && request.url === '/api/settings') return updateSettings(request, response);
   if (request.method === 'POST' && ['/api/steam-inventory', '/api/watchlist/import'].includes(request.url)) {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Import inventory from the dashboard page.' });
-    return request.url === '/api/steam-inventory' ? previewInventory(request, response) : importInventory(request, response);
+    return request.url === '/api/steam-inventory' ? previewInventory(request, response) : saveInventory(request, response);
   }
-  if (request.method === 'POST' && request.url === '/api/watchlist') return updateWatchlist(request, response, null);
+  if (request.method === 'PATCH' && request.url === '/api/watchlist/trade-locks') {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Update trade locks from the dashboard page.' });
+    return saveInventory(request, response);
+  }
+  if (request.url === '/api/watchlist' && ['POST', 'DELETE'].includes(request.method)) {
+    return updateWatchlist(request, response, null);
+  }
   const watchlistId = request.url?.match(/^\/api\/watchlist\/([\da-f-]{36})$/)?.[1];
   if (watchlistId && ['PATCH', 'DELETE'].includes(request.method)) return updateWatchlist(request, response, watchlistId);
   if (request.method === 'POST' && request.url === '/api/refresh') {

@@ -1,6 +1,7 @@
 import { AUTO_REFRESH_MS, createHighlightWatch } from './highlight-watch.mjs';
 
 const el = id => document.getElementById(id);
+const dashboardTitle = document.title;
 const counts = new Intl.NumberFormat();
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const entryUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
@@ -16,6 +17,10 @@ const browserAlerts = el('browser-alerts');
 const steamDelay = el('steam-delay');
 const saveSteamDelay = el('save-steam-delay');
 const steamDelayStatus = el('steam-delay-status');
+const resetWatchlistDialog = el('reset-watchlist-dialog');
+const resetWatchlistConfirm = el('confirm-reset-watchlist');
+const resetWatchlistCancel = el('cancel-reset-watchlist');
+const resetWatchlistError = el('reset-watchlist-error');
 const highlightToggle = el('toggle-highlighting');
 const highlightedOnlyToggle = el('highlighted-only');
 const addSkinButton = el('add-skin');
@@ -23,6 +28,7 @@ const inventoryDialog = el('inventory-dialog');
 const inventoryProfile = el('inventory-profile');
 const inventoryPreviewButton = el('inventory-preview-button');
 const inventoryAddButton = el('inventory-add');
+const inventoryUpdateLocks = el('inventory-update-locks');
 const inventoryCloseButton = el('inventory-close');
 const skinDialog = el('skin-dialog');
 const skinForm = el('skin-form');
@@ -56,15 +62,20 @@ let watchlistPending = false;
 let inventoryMode = '';
 let inventoryAction = null;
 let inventoryRows = [];
+let inventoryUnverifiedCount = 0;
 
 function targetQuote(row) {
   return row.target.market ?? row.dmarket;
 }
 
+function dmarketError(row) {
+  return row.dmarketError ?? state.dmarketError;
+}
+
 function targetMatchRatio(row) {
   const ask = row.steam?.ask;
   const bid = targetQuote(row)?.bid;
-  if (row.steamError || (!row.target.market && state.dmarketError) || bid == null || !(ask > 0)) return null;
+  if (row.steamError || (!row.target.market && dmarketError(row)) || bid == null || !(ask > 0)) return null;
   const ratio = bid / ask;
   return ratio + Number.EPSILON >= targetToSteamAskThreshold ? ratio : null;
 }
@@ -101,7 +112,8 @@ function cell(tr, value, info) {
 function quoteCell(tr, quote, side, error, sourceFailed, unmatched) {
   const hasQuote = quote?.[side] != null;
   const checked = quote ? `Checked ${time.format(new Date(quote.at))}` : '';
-  const details = [checked, error, !hasQuote && (quote ? unmatched : 'Awaiting quote')].filter(Boolean).join('. ');
+  const details = [checked, error, hasQuote && sourceFailed && 'Showing the last available quote',
+    !hasQuote && (quote ? unmatched : 'Awaiting quote')].filter(Boolean).join('. ');
   const td = cell(tr, hasQuote ? usd.format(quote[side]) : null, details);
   if (hasQuote && sourceFailed) td.classList.add('retained');
   return td;
@@ -109,7 +121,7 @@ function quoteCell(tr, quote, side, error, sourceFailed, unmatched) {
 
 function targetPriceCell(tr, row) {
   const quote = targetQuote(row);
-  const sourceError = row.target.market ? '' : state.dmarketError;
+  const sourceError = row.target.market ? '' : dmarketError(row);
   const td = quoteCell(tr, quote, 'bid', sourceError, !!sourceError, 'No DMarket target returned');
   if (!highlightingEnabled) return;
   const ratio = targetMatchRatio(row);
@@ -168,10 +180,16 @@ function renderRows(rows) {
     const steamError = row.steamError;
     quoteCell(tr, row.steam, 'ask', steamError, !!steamError, 'No Steam sell listing returned');
     quoteCell(tr, row.steam, 'bid', steamError, !!steamError, 'No Steam buy order returned');
-    quoteCell(tr, row.dmarket, 'ask', state.dmarketError, !!state.dmarketError, 'No DMarket listing returned');
+    const marketError = dmarketError(row);
+    quoteCell(tr, row.dmarket, 'ask', marketError, !!marketError, 'No DMarket listing returned');
     targetPriceCell(tr, row);
     cell(tr, row.entryPrice == null ? null : entryUsd.format(row.entryPrice), 'Entry price per unit');
-    cell(tr, counts.format(row.open));
+    const quantity = cell(tr, counts.format(row.open));
+    if (row.lockedQuantity) {
+      const locked = document.createElement('small');
+      locked.textContent = `${counts.format(row.lockedQuantity)} trade locked`;
+      quantity.append(locked);
+    }
     targetSaleCell(tr, row);
     body.append(tr);
   }
@@ -218,8 +236,11 @@ function render() {
     ? `Refreshing Steam · ${state.active.completed} / ${state.active.total} · up to 15 requests/min` : 'Preparing refresh…');
   const stamp = state.startedAt ? `Refresh started ${time.format(new Date(state.startedAt))}` : 'Ready to refresh.';
   const failures = state.rows.filter(row => row.steamError).length;
+  const dmarketFailures = state.rows.filter(dmarketError).length;
   el('status').textContent = [
     progress || stamp, actionMessage, state.dmarketError,
+    !state.dmarketError && dmarketFailures > 0 &&
+      `DMarket prices unavailable for ${dmarketFailures} ${dmarketFailures === 1 ? 'skin' : 'skins'}. Any previous quotes are marked stale.`,
     state.steamRateLimited && 'Steam rate limited requests. Try again in five minutes.',
     failures > 0 && `Steam returned errors for ${failures} tracked ${failures === 1 ? 'skin' : 'skins'}.`,
   ].filter(Boolean).join(' · ');
@@ -251,7 +272,7 @@ function showSettingsPage(moveFocus) {
   el('dashboard').hidden = settingsOpen;
   el('settings').hidden = !settingsOpen;
   document.querySelector('.skip-link').hidden = settingsOpen;
-  document.title = settingsOpen ? 'Settings · Rust Skin Dashboard' : 'Rust Skin Dashboard';
+  document.title = settingsOpen ? `Settings · ${dashboardTitle}` : dashboardTitle;
   if (moveFocus) el(settingsOpen ? 'settings-title' : 'open-settings').focus();
 }
 
@@ -274,7 +295,7 @@ function reportHighlights() {
   for (const row of rows) {
     if (row.steamError || !(Date.parse(row.steam?.at) >= start)) continue;
     const timestamp = row.target.market?.checkedAt ??
-      (state.dmarketError ? NaN : Date.parse(row.dmarket?.at));
+      (dmarketError(row) ? NaN : Date.parse(row.dmarket?.at));
     if (timestamp >= start) matches.push([row.name, targetMatchRatio(row) !== null]);
   }
   const added = highlightWatch.observe(state.startedAt, matches, rows.map(row => row.name));
@@ -453,6 +474,18 @@ function availableInventoryRows() {
   return inventoryRows.filter(row => !row.tracked);
 }
 
+function heldInventoryRows() {
+  const held = new Set(state?.rows.filter(row => row.open > 0).map(row => row.name));
+  return inventoryRows.filter(row => row.tracked && !row.lockCheckIncomplete && held.has(row.name));
+}
+
+function updateTradeLockButton() {
+  inventoryUpdateLocks.hidden = !heldInventoryRows().length;
+  inventoryUpdateLocks.disabled = Boolean(inventoryMode) || inventoryUpdateLocks.hidden;
+  inventoryUpdateLocks.setAttribute('aria-busy', inventoryAction === inventoryUpdateLocks);
+  inventoryUpdateLocks.textContent = inventoryAction === inventoryUpdateLocks ? 'Updating trade locks…' : 'Update trade locks';
+}
+
 function updateInventoryControls() {
   const busy = Boolean(inventoryMode);
   const available = availableInventoryRows();
@@ -460,6 +493,7 @@ function updateInventoryControls() {
   inventoryAddButton.disabled = busy || inventoryAddButton.hidden;
   inventoryAddButton.setAttribute('aria-busy', inventoryAction === inventoryAddButton);
   inventoryAddButton.textContent = inventoryAction === inventoryAddButton ? 'Adding skins…' : 'Add all';
+  updateTradeLockButton();
   for (const row of inventoryRows) {
     row.controls.hidden = row.tracked;
     row.input.disabled = busy || row.tracked;
@@ -469,14 +503,15 @@ function updateInventoryControls() {
     row.status.textContent = [
       row.tracked && 'Already tracked',
       row.tradeLocked && (row.lockedQuantity && row.lockedQuantity < row.quantity
-        ? `${counts.format(row.lockedQuantity)} temporarily trade locked`
-        : 'Temporarily trade locked'),
+        ? `${counts.format(row.lockedQuantity)} trade locked`
+        : 'Trade locked'),
+      row.lockCheckIncomplete && 'Some units unverified',
     ].filter(Boolean).join(' · ');
     row.status.hidden = !row.status.textContent;
   }
   el('inventory-summary').textContent = inventoryRows.length
     ? `${counts.format(inventoryRows.length)} Rust skins · ${counts.format(available.length)} ready to add`
-    : 'No Rust skins found in this inventory.';
+    : inventoryUnverifiedCount ? 'No Rust skins could be confirmed.' : 'No Rust skins found in this inventory.';
 }
 
 function setInventoryMode(mode = '', action = null) {
@@ -487,6 +522,7 @@ function setInventoryMode(mode = '', action = null) {
   inventoryCloseButton.disabled = Boolean(mode);
   inventoryPreviewButton.setAttribute('aria-busy', mode === 'preview');
   inventoryPreviewButton.textContent = mode === 'preview' ? 'Loading inventory…' : 'Load inventory';
+  el('inventory-loading').hidden = mode !== 'preview';
   updateInventoryControls();
 }
 
@@ -501,11 +537,18 @@ function trackInventoryRows() {
     }
   }
   if (changed) updateInventoryControls();
+  else updateTradeLockButton();
 }
 
-function showInventoryPreview(items = null) {
+function showInventoryPreview(items = null, { unverifiedCount = 0, rateLimited = false } = {}) {
   inventoryRows = [];
+  inventoryUnverifiedCount = unverifiedCount;
   el('inventory-preview').hidden = items === null;
+  const warning = el('inventory-warning');
+  warning.hidden = !unverifiedCount;
+  warning.textContent = unverifiedCount
+    ? `${rateLimited ? 'Steam rate limited the extra checks. ' : ''}Could not verify some units for ${counts.format(unverifiedCount)} ${unverifiedCount === 1 ? 'skin' : 'skins'}. The preview shows only confirmed units.`
+    : '';
   const visible = (items ?? []).filter(item => item.marketable || item.tradeLocked)
     .sort((left, right) => right.quantity - left.quantity || collator.compare(left.name, right.name));
   const list = document.createDocumentFragment();
@@ -549,9 +592,9 @@ function showInventoryPreview(items = null) {
   updateInventoryControls();
 }
 
-async function requestInventory(endpoint, values, fallback) {
+async function requestInventory(endpoint, values, fallback, method = 'POST') {
   const response = await fetch(endpoint, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(values),
   });
@@ -599,7 +642,10 @@ el('inventory-form').addEventListener('submit', async event => {
   try {
     const result = await requestInventory('/api/steam-inventory', { profile }, 'Could not preview the Steam inventory.');
     if (!Array.isArray(result.items)) throw new Error('Could not preview the Steam inventory.');
-    showInventoryPreview(result.items);
+    if (result.items.some(item => !Array.isArray(item.tradeLocks))) {
+      throw new Error('Restart the dashboard server to track trade locks, then try again.');
+    }
+    showInventoryPreview(result.items, result);
     previewed = true;
   } catch (error) {
     showInventoryError(error.message || 'Could not preview the Steam inventory.');
@@ -623,7 +669,9 @@ async function importInventoryRows(rows, initiator) {
     invalid.input.reportValidity();
     return;
   }
-  const items = selected.map(row => ({ name: row.name, quantity: row.input.valueAsNumber }));
+  const items = selected.map(row => ({
+    name: row.name, quantity: row.input.valueAsNumber, inventoryQuantity: row.quantity, tradeLocks: row.tradeLocks,
+  }));
   setInventoryMode('import', initiator);
   let result;
   try {
@@ -652,9 +700,67 @@ async function importInventoryRows(rows, initiator) {
 }
 
 inventoryAddButton.addEventListener('click', () => void importInventoryRows(availableInventoryRows(), inventoryAddButton));
+inventoryUpdateLocks.addEventListener('click', async () => {
+  if (inventoryMode) return;
+  const items = heldInventoryRows().map(row => ({
+    name: row.name, inventoryQuantity: row.quantity, tradeLocks: row.tradeLocks,
+  }));
+  if (!items.length) return;
+  showInventoryError();
+  showInventoryResult();
+  setInventoryMode('locks', inventoryUpdateLocks);
+  try {
+    const result = await requestInventory('/api/watchlist/trade-locks', { items }, 'Could not update trade locks.', 'PATCH');
+    const updated = `Trade locks checked for ${counts.format(result.updated)} ${result.updated === 1 ? 'skin' : 'skins'}.`;
+    const skipped = result.skipped ? ' Skipped skins with a held quantity above the inventory quantity.' : '';
+    showInventoryResult(updated + skipped);
+    await syncPending;
+    await sync();
+    el('inventory-result').focus();
+  } catch (error) {
+    showInventoryError(error.message || 'Could not update trade locks.');
+  } finally {
+    setInventoryMode();
+  }
+});
 
 refreshButton.addEventListener('click', refreshPrices);
 window.addEventListener('hashchange', () => showSettingsPage(location.hash === '#settings' || !location.hash));
+el('open-reset-watchlist').addEventListener('click', () => {
+  resetWatchlistError.hidden = true;
+  resetWatchlistDialog.showModal();
+});
+resetWatchlistCancel.addEventListener('click', () => resetWatchlistDialog.close());
+resetWatchlistDialog.addEventListener('cancel', event => {
+  if (watchlistPending) event.preventDefault();
+});
+resetWatchlistConfirm.addEventListener('click', async () => {
+  if (watchlistPending) return;
+  watchlistPending = true;
+  resetWatchlistConfirm.disabled = true;
+  resetWatchlistCancel.disabled = true;
+  resetWatchlistError.hidden = true;
+  try {
+    const response = await fetch('/api/watchlist', { method: 'DELETE' });
+    if (!response.ok) throw new Error();
+  } catch {
+    resetWatchlistError.textContent = 'Could not reset the watchlist. Try again.';
+    resetWatchlistError.hidden = false;
+    return;
+  } finally {
+    watchlistPending = false;
+    resetWatchlistConfirm.disabled = false;
+    resetWatchlistCancel.disabled = false;
+  }
+  actionMessage = 'Watchlist reset.';
+  const status = el('reset-watchlist-status');
+  status.hidden = false;
+  status.textContent = actionMessage;
+  highlightWatch.reset();
+  resetWatchlistDialog.close();
+  await syncPending;
+  await sync();
+});
 el('steam-delay-form').addEventListener('submit', async event => {
   event.preventDefault();
   if (steamDelay.disabled) return;

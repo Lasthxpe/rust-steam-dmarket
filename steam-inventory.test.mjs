@@ -17,7 +17,7 @@ test('profile input allows Steam profile and inventory links only', () => {
 
 test('inventory resolves vanity URLs, paginates, and counts unique items by market name', async () => {
   const calls = [];
-  const result = await steamInventory('https://steamcommunity.com/id/test-profile', async url => {
+  const { items: result } = await steamInventory('https://steamcommunity.com/id/test-profile', async url => {
     calls.push(url.href);
     if (calls.length === 1) return new Response(`<profile><steamID64>${id}</steamID64></profile>`);
     if (calls.length === 2) return page([asset('0', '1', '2'), asset('1', '2', '1')], {
@@ -30,7 +30,7 @@ test('inventory resolves vanity URLs, paginates, and counts unique items by mark
     return page([asset('1', '2', '1'), asset('2', '1', '3')]);
   });
   assert.deepEqual(result, [
-    { name: 'Fixture  Skin', quantity: 5, marketable: true, tradeLocked: false, lockedQuantity: 0 },
+    { name: 'Fixture  Skin', quantity: 5, marketable: true, tradeLocked: false, lockedQuantity: 0, tradeLocks: [] },
   ]);
   assert.equal(calls[0], 'https://steamcommunity.com/id/test-profile/?xml=1');
   assert.equal(new URL(calls[1]).pathname, `/inventory/${id}/252490/2`);
@@ -57,7 +57,7 @@ test('inventory hides permanent restrictions and groups confirmed temporary lock
     asset('4', '3', '8'), asset('5', '4', '9'), asset('6', '5', '10'),
   ];
   const requested = [];
-  const result = await steamInventory(id, async url => {
+  const { items: result } = await steamInventory(id, async url => {
     if (url.pathname.startsWith('/inventory/')) return page(assets, { descriptions });
     const name = decodeURIComponent(url.pathname.split('/').at(-1));
     requested.push(name);
@@ -68,13 +68,69 @@ test('inventory hides permanent restrictions and groups confirmed temporary lock
   });
   assert.deepEqual(requested, ['Unlisted Skin', 'Confirmed Skin', 'Trade Only']);
   assert.deepEqual(result, [
-    { name: 'Confirmed Skin', quantity: 8, marketable: false, tradeLocked: true, lockedQuantity: 8 },
-    { name: 'Mixed Skin', quantity: 7, marketable: true, tradeLocked: true, lockedQuantity: 4 },
+    { name: 'Confirmed Skin', quantity: 8, marketable: false, tradeLocked: true, lockedQuantity: 8,
+      tradeLocks: [{ quantity: 8, unlockAt: null }] },
+    { name: 'Mixed Skin', quantity: 7, marketable: true, tradeLocked: true, lockedQuantity: 4,
+      tradeLocks: [{ quantity: 4, unlockAt: expiry * 1000 }] },
   ]);
 });
 
+test('marketable items that Steam marks nontradable have no assumed unlock date', async () => {
+  const { items: rows } = await steamInventory(id, async () => page([asset('1', '1', '2')], {
+    descriptions: [{ classid: '1', market_hash_name: 'Market only', tradable: 0, marketable: 1 }],
+  }));
+  assert.equal(rows[0].lockedQuantity, 2);
+  assert.deepEqual(rows[0].tradeLocks, [{ quantity: 2, unlockAt: null }]);
+});
+
+test('failed optional trade-lock checks keep confirmed quantities and stop extra requests on 429', async () => {
+  const candidate = { tradable: 0, marketable: 0, market_tradable_restriction: 7, market_marketable_restriction: 7 };
+  const descriptions = [
+    { classid: '1', market_hash_name: 'Mixed Skin', marketable: 1 },
+    { ...candidate, classid: '2', market_hash_name: 'Mixed Skin' },
+    { ...candidate, classid: '3', market_hash_name: 'Other Skin' },
+  ];
+  for (const status of [503, 429]) {
+    let extra = 0;
+    const result = await steamInventory(id, async url => {
+      if (url.pathname.startsWith('/inventory/')) {
+        return page([asset('1', '1', '2'), asset('2', '2', '3'), asset('3', '3', '1')], { descriptions });
+      }
+      extra += 1;
+      throw new MarketError('Test Steam error', status);
+    });
+    assert.equal(extra, status === 429 ? 1 : 2);
+    assert.equal(result.rateLimited, status === 429);
+    assert.equal(result.unverifiedCount, 2);
+    assert.deepEqual(result.items, [{
+      name: 'Mixed Skin', quantity: 2, marketable: true, tradeLocked: false, lockedQuantity: 0,
+      tradeLocks: [], lockCheckIncomplete: true,
+    }]);
+  }
+});
+
+test('an expired lock notice alone does not confirm a nonmarketable unit', async () => {
+  const expired = Math.floor(Date.now() / 1000) - 86_400;
+  const expiredItem = {
+    classid: '1', instanceid: '1', market_hash_name: 'Mixed Skin', marketable: 0, tradable: 0,
+    market_tradable_restriction: 7, market_marketable_restriction: 7,
+    owner_descriptions: [{ type: 'text', value: `Tradable & Marketable After [date]${expired}[/date]` }],
+  };
+  const result = await steamInventory(id, async url => {
+    assert.match(url.pathname, /^\/inventory\//);
+    return page([asset('1', '1', '2'), { ...asset('2', '1', '3'), instanceid: '1' }], {
+      descriptions: [{ classid: '1', market_hash_name: 'Mixed Skin', marketable: 1 }, expiredItem],
+    });
+  });
+  assert.equal(result.unverifiedCount, 1);
+  assert.equal(result.items[0].quantity, 2);
+  assert.equal(result.items[0].lockCheckIncomplete, true);
+  assert.equal(result.items[0].lockedQuantity, 0);
+});
+
 test('inventory distinguishes empty, private, failed and incomplete responses', async () => {
-  assert.deepEqual(await steamInventory(id, async () => Response.json({ success: 1, total_inventory_count: 0 })), []);
+  assert.deepEqual(await steamInventory(id, async () => Response.json({ success: 1, total_inventory_count: 0 })),
+    { items: [], unverifiedCount: 0, rateLimited: false });
   await assert.rejects(steamInventory(id, async () => { throw new MarketError('Forbidden', 403); }), /inventory public/);
   await assert.rejects(steamInventory(id, async () => { throw new MarketError('Steam rate limited', 429); }), { status: 429 });
   await assert.rejects(steamInventory(id, async () => page([], { more_items: 1, last_assetid: '1' })), /invalid inventory page cursor/);

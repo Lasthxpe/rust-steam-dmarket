@@ -67,19 +67,29 @@ function releaseTime(value, now) {
 }
 
 function futureRelease(item, now) {
-  let tradeOnly = false;
+  let marketAt = 0;
+  let tradeAt = 0;
+  let reliable = true;
+  let expired = false;
   for (const lines of [item.owner_descriptions, item.descriptions]) {
     if (!Array.isArray(lines)) continue;
     for (const line of lines) {
       if (line?.type === 'usertext' || typeof line?.value !== 'string') continue;
       const text = [line.label, line.value].filter(value => typeof value === 'string' && value.trim()).join(' ').trim();
       const notice = /^(Tradable\s*(?:\/|&|and)\s*Marketable|Marketable|Tradable) After\s*:?\s+(.+)$/i.exec(text);
-      if (!notice || !(releaseTime(notice[2], now) > now)) continue;
-      if (/marketable/i.test(notice[1])) return 'market';
-      tradeOnly = true;
+      if (!notice) continue;
+      const at = releaseTime(notice[2], now);
+      if (!Number.isFinite(at)) continue;
+      if (at <= now) {
+        expired = true;
+        continue;
+      }
+      if (!/\[date\]|\b(?:GMT|UTC)\b|Z$|[+-]\d{2}:?\d{2}\b/i.test(notice[2])) reliable = false;
+      if (/marketable/i.test(notice[1])) marketAt = Math.max(marketAt, at);
+      if (/tradable/i.test(notice[1])) tradeAt = Math.max(tradeAt, at);
     }
   }
-  return tradeOnly ? 'trade' : null;
+  return { marketAt, tradeAt, reliable, expired };
 }
 
 async function hasMarketableClass(item, request) {
@@ -87,14 +97,15 @@ async function hasMarketableClass(item, request) {
     const response = await request(new URL(steamUrl(marketName(item))));
     const html = await response.text();
     const raw = /<script\b[^>]*\bid="valve-ssr-data"[^>]*>([\s\S]*?)<\/script>/i.exec(html)?.[1];
-    if (!raw) return false;
+    if (!raw) return 'unverified';
     const queries = JSON.parse(JSON.parse(raw).renderContext.queryData).queries;
+    if (!Array.isArray(queries)) return 'unverified';
     return queries.some(({ queryKey, state }) => queryKey?.[0] === 'market' && queryKey[1] === 'description' &&
       queryKey[2] === 252490 && queryKey[3] === marketName(item) && isMarketable(state?.data) &&
       state.data.classid === item.classid && marketName(state.data) === marketName(item));
   } catch (error) {
-    if (error instanceof MarketError && error.status !== 404) throw error;
-    return false;
+    if (error?.status === 404) return false;
+    return error?.status === 429 ? 'rate-limited' : 'unverified';
   }
 }
 
@@ -104,6 +115,8 @@ async function groupInventory(assets, descriptions, request) {
   const confirmedClasses = new Map();
   const eligibility = new Map();
   const groups = new Map();
+  const unverifiedNames = new Set();
+  let rateLimited = false;
 
   for (const asset of assets.values()) {
     const key = descriptionKey(asset);
@@ -112,23 +125,38 @@ async function groupInventory(assets, descriptions, request) {
     const name = marketName(item);
     if (!name) continue;
     if (!eligibility.has(key)) {
-      const release = futureRelease(item, now);
+      const { marketAt, tradeAt, reliable, expired } = futureRelease(item, now);
       const marketable = isMarketable(item);
-      let tradeLocked = release !== null;
-      if (!marketable && release !== 'market') {
-        const hasCooldown = [0, '0', false].includes(item.tradable) &&
+      const notTradable = [0, '0', false].includes(item.tradable);
+      let tradeLocked = Boolean(marketAt || tradeAt || (marketable && notTradable));
+      let unverified = !marketable && expired && !marketAt && !tradeAt;
+      if (!marketable && !marketAt && !unverified) {
+        const hasCooldown = notTradable &&
           Number(item.market_tradable_restriction) > 0 && Number(item.market_marketable_restriction) > 0;
         const classKey = marketClass(item);
         // A cooldown field is only purchase policy. An exact marketable class separately confirms the item type.
-        if ((hasCooldown || release === 'trade') && !listedClasses.has(classKey) && !confirmedClasses.has(classKey)) {
-          confirmedClasses.set(classKey, await hasMarketableClass(item, request));
+        if (hasCooldown || tradeAt) {
+          if (listedClasses.has(classKey)) {
+            tradeLocked = true;
+          } else {
+            if (!confirmedClasses.has(classKey)) {
+              const result = rateLimited ? 'unverified' : await hasMarketableClass(item, request);
+              confirmedClasses.set(classKey, result);
+              if (result === 'rate-limited') rateLimited = true;
+            }
+            const result = confirmedClasses.get(classKey);
+            tradeLocked = result === true;
+            unverified = result === 'unverified' || result === 'rate-limited';
+          }
         }
-        tradeLocked = (hasCooldown || release === 'trade') &&
-          (listedClasses.has(classKey) || confirmedClasses.get(classKey) === true);
       }
-      eligibility.set(key, { marketable, tradeLocked });
+      const unlockAt = reliable && (marketAt || marketable) && (!notTradable || tradeAt)
+        ? Math.max(marketAt, tradeAt) || null
+        : null;
+      eligibility.set(key, { marketable, tradeLocked, unlockAt, unverified });
     }
-    const { marketable, tradeLocked } = eligibility.get(key);
+    const { marketable, tradeLocked, unlockAt, unverified } = eligibility.get(key);
+    if (unverified) unverifiedNames.add(name);
     if (!marketable && !tradeLocked) continue;
     const quantity = numericId(asset.amount) ? Number(asset.amount) : NaN;
     if (!Number.isSafeInteger(quantity) || quantity <= 0) {
@@ -137,11 +165,18 @@ async function groupInventory(assets, descriptions, request) {
     const previous = groups.get(name);
     const total = (previous?.quantity ?? 0) + quantity;
     if (!Number.isSafeInteger(total)) throw new MarketError('Steam returned an invalid inventory quantity.', 502);
+    const lockQuantities = previous?.lockQuantities ?? new Map();
+    if (tradeLocked) lockQuantities.set(unlockAt, (lockQuantities.get(unlockAt) ?? 0) + quantity);
     const lockedQuantity = (previous?.lockedQuantity ?? 0) + (tradeLocked ? quantity : 0);
     groups.set(name, { name, quantity: total, marketable: marketable || Boolean(previous?.marketable),
-      tradeLocked: lockedQuantity > 0, lockedQuantity });
+      tradeLocked: lockedQuantity > 0, lockedQuantity, lockQuantities });
   }
-  return [...groups.values()].sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name));
+  const items = [...groups.values()].map(({ lockQuantities, ...group }) => ({
+    ...group,
+    tradeLocks: Array.from(lockQuantities, ([unlockAt, quantity]) => ({ quantity, unlockAt })),
+    ...(unverifiedNames.has(group.name) && { lockCheckIncomplete: true }),
+  })).sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name));
+  return { items, unverifiedCount: unverifiedNames.size, rateLimited };
 }
 
 async function readInventoryPage(url, request) {
