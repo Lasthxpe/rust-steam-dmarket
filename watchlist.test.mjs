@@ -18,6 +18,7 @@ test('watchlist starts empty, serializes saves, and survives restart', async t =
   const path = await fixture(t);
   const store = await openWatchlist(path);
   assert.deepEqual(store.items(), []);
+  assert.equal(store.steamRequestInterval(), 5000);
   const [first, second] = await Promise.all([
     store.add({ name: '  Test  Skin A   ', quantity: null, entryPrice: null }),
     store.add({ name: 'Test Skin B', quantity: 3, entryPrice: 0 }),
@@ -39,4 +40,37 @@ test('invalid saved data is rejected', async t => {
   const path = await fixture(t);
   await writeFile(path, '{"version":2,"rows":[]}');
   await assert.rejects(openWatchlist(path), /Could not read the local watchlist/);
+});
+
+test('Steam request delay defaults for older watchlists and persists alongside concurrent edits', async t => {
+  const path = await fixture(t);
+  await writeFile(path, '{"version":1,"rows":[]}');
+  const store = await openWatchlist(path);
+  assert.equal(store.steamRequestInterval(), 5000);
+  assert.throws(() => store.setSteamRequestInterval(3999), { status: 400 });
+  assert.equal(await store.setSteamRequestInterval(4000), 4000);
+  const [saved, item] = await Promise.all([
+    store.setSteamRequestInterval(6250),
+    store.add({ name: 'Test Skin' }),
+  ]);
+  assert.equal(saved, 6250);
+  const reopened = await openWatchlist(path);
+  assert.equal(reopened.steamRequestInterval(), 6250);
+  assert.deepEqual(reopened.items(), [item]);
+});
+
+test('bulk inventory import is atomic and leaves existing holdings and prices intact', async t => {
+  const path = await fixture(t);
+  const store = await openWatchlist(path);
+  const existing = await store.add({ name: 'Stored', quantity: 5, entryPrice: 1.29 });
+  assert.throws(() => store.import([{ name: 'Valid', quantity: 1 }, { name: '', quantity: 4 }]), { status: 400 });
+  assert.deepEqual(store.items(), [existing]);
+  const result = await store.import([
+    { name: 'Stored', quantity: 100 }, { name: 'New', quantity: 2 }, { name: 'New', quantity: 9 },
+  ]);
+  assert.deepEqual(result, { added: 1, skipped: 2 });
+  const [stored, added] = (await openWatchlist(path)).items();
+  assert.deepEqual(stored, existing);
+  assert.equal(added.open, 2);
+  assert.equal(added.entryPrice, null);
 });

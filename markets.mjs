@@ -1,11 +1,23 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { steamCurrency, usdRate } from './currency.mjs';
+import { DEFAULT_STEAM_REQUEST_INTERVAL_MS } from './settings.mjs';
 
 const STEAM_APP = 252490;
 const DMARKET_PATH = '/marketplace-api/v1/aggregated-prices';
 const TARGET_DEPTH_URL = 'https://api.dmarket.com/order-book/v1/market-depth';
-const STEAM_REQUEST_INTERVAL_MS = 4100;
-let nextSteamRequestAt = 0;
+let steamRequestIntervalMs = DEFAULT_STEAM_REQUEST_INTERVAL_MS;
+let lastSteamRequestAt = -Infinity;
+let intervalChange = new AbortController();
+let steamCooldownUntil = 0;
+
+export const steamRateLimited = () => Date.now() < steamCooldownUntil;
+
+export function setSteamRequestInterval(intervalMs) {
+  if (steamRequestIntervalMs === intervalMs) return;
+  steamRequestIntervalMs = intervalMs;
+  intervalChange.abort();
+  intervalChange = new AbortController();
+}
 
 export const steamUrl = name => `https://steamcommunity.com/market/listings/${STEAM_APP}/${encodeURIComponent(name)}`;
 
@@ -54,15 +66,35 @@ export function parseSteam(payload, now = new Date()) {
   return { ask, bid, currency, at: now.toISOString() };
 }
 
+export async function steamFetch(url, options) {
+  // Reserve each request at dispatch, including the first one in a later refresh.
+  while (!steamRateLimited()) {
+    const now = performance.now();
+    const remaining = Math.ceil(steamRequestIntervalMs - (now - lastSteamRequestAt));
+    if (remaining <= 0) {
+      lastSteamRequestAt = now;
+      break;
+    }
+    const { signal } = intervalChange;
+    try {
+      await delay(remaining, undefined, { signal });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+  }
+  if (steamRateLimited()) throw new MarketError('Steam is rate limiting requests. Try again in a few minutes.', 429);
+  try {
+    return await marketFetch(url, 'Steam', options);
+  } catch (error) {
+    if (error.status === 429) steamCooldownUntil = Date.now() + 5 * 60_000;
+    throw error;
+  }
+}
+
 export async function steamQuote(name) {
   const url = new URL('https://steamcommunity.com/market/orderbook');
   url.search = new URLSearchParams({ q: 'Load', qp: JSON.stringify([STEAM_APP, name]) });
-  // Reserve each request at dispatch, including the first one in a later refresh.
-  while (performance.now() < nextSteamRequestAt) {
-    await delay(Math.ceil(nextSteamRequestAt - performance.now()));
-  }
-  nextSteamRequestAt = performance.now() + STEAM_REQUEST_INTERVAL_MS;
-  const response = await marketFetch(url, 'Steam', {
+  const response = await steamFetch(url, {
     headers: { 'x-valve-request-type': 'queryAction' },
   });
   const quote = parseSteam(await response.json());

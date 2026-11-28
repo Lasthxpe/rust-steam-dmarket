@@ -1,13 +1,12 @@
 export const AUTO_REFRESH_MS = 10 * 60_000;
 
 export function createHighlightWatch() {
-  const snapshots = new Map();
+  let previous = null;
   return {
     reset() {
-      snapshots.clear();
+      previous = null;
     },
-    observe(scope, startedAt, matches, names) {
-      const previous = snapshots.get(scope);
+    observe(startedAt, matches, names) {
       if (previous?.startedAt === startedAt) return [];
       if (!previous && names.length && !matches.length) return [];
       const tracked = new Set(names);
@@ -17,7 +16,7 @@ export function createHighlightWatch() {
         if (previous && highlighted && known.get(name) !== true) added.push(name);
         known.set(name, highlighted);
       }
-      snapshots.set(scope, { startedAt, known });
+      previous = { startedAt, known };
       return added;
     },
   };

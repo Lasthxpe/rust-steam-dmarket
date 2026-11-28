@@ -13,7 +13,17 @@ const headings = Array.from(document.querySelectorAll('th[data-sort]'));
 const refreshButton = el('refresh');
 const autoRefresh = el('auto-refresh');
 const browserAlerts = el('browser-alerts');
+const steamDelay = el('steam-delay');
+const saveSteamDelay = el('save-steam-delay');
+const steamDelayStatus = el('steam-delay-status');
+const highlightToggle = el('toggle-highlighting');
+const highlightedOnlyToggle = el('highlighted-only');
 const addSkinButton = el('add-skin');
+const inventoryDialog = el('inventory-dialog');
+const inventoryProfile = el('inventory-profile');
+const inventoryPreviewButton = el('inventory-preview-button');
+const inventoryAddButton = el('inventory-add');
+const inventoryCloseButton = el('inventory-close');
 const skinDialog = el('skin-dialog');
 const skinForm = el('skin-form');
 const skinName = el('skin-name');
@@ -24,8 +34,9 @@ const startRemoveButton = el('start-remove-skin');
 const highlightWatch = createHighlightWatch();
 const autoRefreshPreference = 'rust-skins-auto-refresh';
 const browserAlertsPreference = 'rust-skins-browser-alerts';
+const highlightingPreference = 'rust-skins-highlighting';
+const highlightedOnlyPreference = 'rust-skins-highlighted-only';
 const targetToSteamAskThreshold = 0.75;
-let scope = 'all';
 let sort = 'name';
 let ascending = true;
 let state;
@@ -33,18 +44,24 @@ let polling;
 let actionMessage = '';
 let autoRefreshAt = 0;
 let alertsEnabled = false;
+let highlightingEnabled = true;
+let highlightedOnly = false;
+let savedSteamInterval;
+let steamDelaySaving = false;
 let syncPending = null;
 let refreshPending = false;
 let notificationFailed = false;
 let editingSkin = null;
 let watchlistPending = false;
+let inventoryMode = '';
+let inventoryAction = null;
+let inventoryRows = [];
 
 function targetQuote(row) {
   return row.target.market ?? row.dmarket;
 }
 
 function targetMatchRatio(row) {
-  if (row.entryPrice == null) return null;
   const ask = row.steam?.ask;
   const bid = targetQuote(row)?.bid;
   if (row.steamError || (!row.target.market && state.dmarketError) || bid == null || !(ask > 0)) return null;
@@ -94,6 +111,7 @@ function targetPriceCell(tr, row) {
   const quote = targetQuote(row);
   const sourceError = row.target.market ? '' : state.dmarketError;
   const td = quoteCell(tr, quote, 'bid', sourceError, !!sourceError, 'No DMarket target returned');
+  if (!highlightingEnabled) return;
   const ratio = targetMatchRatio(row);
   if (ratio === null) return;
   tr.classList.add('target-match');
@@ -159,7 +177,8 @@ function renderRows(rows) {
   }
   if (!rows.length) {
     const tr = document.createElement('tr');
-    const message = !state.rows.length ? 'Your watchlist is empty. Add a skin to get started.' : 'No skins in this view.';
+    const message = !state.rows.length ? 'Your watchlist is empty. Add a skin to get started.'
+      : highlightedOnly ? 'No qualifying skins match this view.' : 'No skins match your search.';
     const td = cell(tr, message);
     td.colSpan = headings.length;
     td.className = 'empty';
@@ -184,7 +203,8 @@ function render() {
   if (!state) return;
   const query = el('search').value.trim().toLowerCase();
   const positions = state.rows.filter(row => row.open > 0);
-  const visible = (scope === 'open' ? positions : state.rows).filter(row => row.name.toLowerCase().includes(query));
+  const visible = state.rows.filter(row => row.name.toLowerCase().includes(query)
+    && (!highlightedOnly || targetMatchRatio(row) !== null));
   const units = positions.reduce((sum, row) => sum + row.open, 0);
   const priced = positions.filter(row => row.entryPrice != null);
   const covered = priced.reduce((sum, row) => sum + row.open, 0);
@@ -197,16 +217,15 @@ function render() {
   const progress = state.active && (state.active.total
     ? `Refreshing Steam · ${state.active.completed} / ${state.active.total} · up to 15 requests/min` : 'Preparing refresh…');
   const stamp = state.startedAt ? `Refresh started ${time.format(new Date(state.startedAt))}` : 'Ready to refresh.';
-  const failures = visible.filter(row => row.steamError).length;
+  const failures = state.rows.filter(row => row.steamError).length;
   el('status').textContent = [
     progress || stamp, actionMessage, state.dmarketError,
     state.steamRateLimited && 'Steam rate limited requests. Try again in five minutes.',
-    failures > 0 && `Steam returned errors for ${failures} visible ${failures === 1 ? 'skin' : 'skins'}.`,
+    failures > 0 && `Steam returned errors for ${failures} tracked ${failures === 1 ? 'skin' : 'skins'}.`,
   ].filter(Boolean).join(' · ');
   const refreshing = Boolean(refreshPending || state.active || state.targets.progress);
-  refreshButton.disabled = refreshing || !(scope === 'all' ? state.rows.length : positions.length);
+  refreshButton.disabled = refreshing || !state.rows.length;
   refreshButton.textContent = refreshing ? 'Refreshing…' : 'Refresh prices';
-  for (const view of ['open', 'all']) el(view).setAttribute('aria-pressed', view === scope);
   for (const th of headings) {
     th.setAttribute('aria-sort', th.dataset.sort === sort ? ascending ? 'ascending' : 'descending' : 'none');
   }
@@ -227,11 +246,30 @@ function renderWatchStatus() {
   status.hidden = !status.textContent;
 }
 
+function showSettingsPage(moveFocus) {
+  const settingsOpen = location.hash === '#settings';
+  el('dashboard').hidden = settingsOpen;
+  el('settings').hidden = !settingsOpen;
+  document.querySelector('.skip-link').hidden = settingsOpen;
+  document.title = settingsOpen ? 'Settings · Rust Skin Dashboard' : 'Rust Skin Dashboard';
+  if (moveFocus) el(settingsOpen ? 'settings-title' : 'open-settings').focus();
+}
+
+function renderSteamDelay(intervalMs) {
+  if (steamDelaySaving || intervalMs === savedSteamInterval) return;
+  if (savedSteamInterval === undefined || Math.round(steamDelay.valueAsNumber * 1000) === savedSteamInterval) {
+    steamDelay.value = intervalMs / 1000;
+  }
+  savedSteamInterval = intervalMs;
+  steamDelay.disabled = false;
+  saveSteamDelay.disabled = false;
+  steamDelayStatus.textContent = `Current delay: ${intervalMs / 1000} seconds.`;
+}
+
 function reportHighlights() {
-  const completedScope = state.lastRefreshScope;
-  if (!alertsEnabled || !state.startedAt || !completedScope || state.active) return;
+  if (!alertsEnabled || !state.startedAt || state.active) return;
   const start = Date.parse(state.startedAt);
-  const rows = completedScope === 'open' ? state.rows.filter(row => row.open > 0) : state.rows;
+  const rows = state.rows;
   const matches = [];
   for (const row of rows) {
     if (row.steamError || !(Date.parse(row.steam?.at) >= start)) continue;
@@ -239,7 +277,7 @@ function reportHighlights() {
       (state.dmarketError ? NaN : Date.parse(row.dmarket?.at));
     if (timestamp >= start) matches.push([row.name, targetMatchRatio(row) !== null]);
   }
-  const added = highlightWatch.observe(completedScope, state.startedAt, matches, rows.map(row => row.name));
+  const added = highlightWatch.observe(state.startedAt, matches, rows.map(row => row.name));
   if (!added.length || globalThis.Notification?.permission !== 'granted') return;
   try {
     const title = added.length === 1 ? 'New highlighted Rust skin' : `${added.length} newly highlighted Rust skins`;
@@ -268,11 +306,18 @@ async function readDashboard() {
     const response = await fetch('/api/dashboard');
     if (!response.ok) throw new Error();
     state = await response.json();
+    if (state.steamRequestIntervalMs === undefined) {
+      steamDelayStatus.textContent = 'Restart the dashboard server to load Steam request settings.';
+    } else {
+      renderSteamDelay(state.steamRequestIntervalMs);
+    }
+    trackInventoryRows();
     reportHighlights();
     render();
     renderWatchStatus();
   } catch {
     el('status').textContent = 'Dashboard server is unavailable. Reopen it to continue.';
+    if (savedSteamInterval === undefined) steamDelayStatus.textContent = 'Could not load the saved delay. Retrying…';
     schedule(5000);
     return;
   }
@@ -293,7 +338,7 @@ async function refreshPrices() {
   if (autoRefreshAt) autoRefreshAt = Date.now() + AUTO_REFRESH_MS;
   renderWatchStatus();
   try {
-    const response = await fetch(`/api/refresh?scope=${scope}`, { method: 'POST' });
+    const response = await fetch('/api/refresh', { method: 'POST' });
     if (!response.ok && response.status !== 409) throw new Error();
   } catch {
     actionMessage = 'Refresh could not be started.';
@@ -352,10 +397,7 @@ async function updateWatchlist(method, values) {
     watchlistPending = false;
   }
   actionMessage = removing ? 'Skin removed.' : `Skin ${adding ? 'added' : 'updated'}. Refresh prices to check quotes.`;
-  if (adding) {
-    scope = 'all';
-    el('search').value = '';
-  }
+  if (adding) el('search').value = '';
   skinDialog.close();
   await syncPending;
   await sync();
@@ -394,7 +436,252 @@ el('cancel-remove-skin').addEventListener('click', () => {
   startRemoveButton.focus();
 });
 el('remove-skin').addEventListener('click', () => void updateWatchlist('DELETE'));
+
+function showInventoryError(message = '') {
+  const error = el('inventory-error');
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+function showInventoryResult(message = '') {
+  const result = el('inventory-result');
+  result.textContent = message;
+  result.hidden = !message;
+}
+
+function availableInventoryRows() {
+  return inventoryRows.filter(row => !row.tracked);
+}
+
+function updateInventoryControls() {
+  const busy = Boolean(inventoryMode);
+  const available = availableInventoryRows();
+  inventoryAddButton.hidden = !available.length;
+  inventoryAddButton.disabled = busy || inventoryAddButton.hidden;
+  inventoryAddButton.setAttribute('aria-busy', inventoryAction === inventoryAddButton);
+  inventoryAddButton.textContent = inventoryAction === inventoryAddButton ? 'Adding skins…' : 'Add all';
+  for (const row of inventoryRows) {
+    row.controls.hidden = row.tracked;
+    row.input.disabled = busy || row.tracked;
+    row.button.disabled = busy || row.tracked;
+    row.button.setAttribute('aria-busy', inventoryAction === row.button);
+    row.button.textContent = inventoryAction === row.button ? 'Adding…' : 'Add';
+    row.status.textContent = [
+      row.tracked && 'Already tracked',
+      row.tradeLocked && (row.lockedQuantity && row.lockedQuantity < row.quantity
+        ? `${counts.format(row.lockedQuantity)} temporarily trade locked`
+        : 'Temporarily trade locked'),
+    ].filter(Boolean).join(' · ');
+    row.status.hidden = !row.status.textContent;
+  }
+  el('inventory-summary').textContent = inventoryRows.length
+    ? `${counts.format(inventoryRows.length)} Rust skins · ${counts.format(available.length)} ready to add`
+    : 'No Rust skins found in this inventory.';
+}
+
+function setInventoryMode(mode = '', action = null) {
+  inventoryMode = mode;
+  inventoryAction = action;
+  inventoryProfile.disabled = Boolean(mode);
+  inventoryPreviewButton.disabled = Boolean(mode);
+  inventoryCloseButton.disabled = Boolean(mode);
+  inventoryPreviewButton.setAttribute('aria-busy', mode === 'preview');
+  inventoryPreviewButton.textContent = mode === 'preview' ? 'Loading inventory…' : 'Load inventory';
+  updateInventoryControls();
+}
+
+function trackInventoryRows() {
+  if (!inventoryDialog.open || !inventoryRows.length) return;
+  const names = new Set(state?.rows.map(row => row.name));
+  let changed = false;
+  for (const row of inventoryRows) {
+    if (!row.tracked && names.has(row.name)) {
+      row.tracked = true;
+      changed = true;
+    }
+  }
+  if (changed) updateInventoryControls();
+}
+
+function showInventoryPreview(items = null) {
+  inventoryRows = [];
+  el('inventory-preview').hidden = items === null;
+  const visible = (items ?? []).filter(item => item.marketable || item.tradeLocked)
+    .sort((left, right) => right.quantity - left.quantity || collator.compare(left.name, right.name));
+  const list = document.createDocumentFragment();
+  for (const item of visible) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    const quantity = document.createElement('span');
+    const status = document.createElement('small');
+    name.className = 'inventory-item-name';
+    name.textContent = item.name;
+    quantity.className = 'inventory-owned';
+    quantity.textContent = `${counts.format(item.quantity)} owned`;
+    name.append(status);
+    const controls = document.createElement('div');
+    controls.className = 'inventory-row-controls';
+    const label = document.createElement('label');
+    label.textContent = 'Qty to add';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '1';
+    input.max = String(Math.min(item.quantity, 1_000_000));
+    input.value = input.max;
+    input.step = '1';
+    input.inputMode = 'numeric';
+    input.required = true;
+    input.setAttribute('aria-label', `Qty to add for ${item.name}`);
+    label.append(input);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary';
+    button.setAttribute('aria-label', `Add ${item.name}`);
+    const row = { ...item, controls, input, button, status };
+    button.addEventListener('click', () => void importInventoryRows([row], button));
+    controls.append(label, button);
+    li.append(name, quantity, controls);
+    list.append(li);
+    inventoryRows.push(row);
+  }
+  el('inventory-items').replaceChildren(list);
+  trackInventoryRows();
+  updateInventoryControls();
+}
+
+async function requestInventory(endpoint, values, fallback) {
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(values),
+  });
+  const result = await response.json().catch(() => null);
+  if (response.status === 404 && result?.error === 'Page not found.') {
+    throw new Error('Restart the dashboard server to enable Steam inventory import, then try again.');
+  }
+  if (!response.ok || !result) throw new Error(result?.error || fallback);
+  return result;
+}
+
+el('open-inventory').addEventListener('click', () => {
+  inventoryDialog.showModal();
+  inventoryProfile.focus();
+});
+inventoryCloseButton.addEventListener('click', () => inventoryDialog.close());
+inventoryDialog.addEventListener('cancel', event => {
+  if (inventoryMode) event.preventDefault();
+});
+inventoryDialog.addEventListener('close', () => {
+  inventoryProfile.value = '';
+  showInventoryError();
+  showInventoryResult();
+  showInventoryPreview();
+});
+inventoryProfile.addEventListener('input', () => {
+  showInventoryError();
+  showInventoryResult();
+  showInventoryPreview();
+});
+el('inventory-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (inventoryMode) return;
+  const profile = inventoryProfile.value.trim();
+  showInventoryError();
+  showInventoryResult();
+  showInventoryPreview();
+  if (!profile) {
+    showInventoryError('Enter a SteamID64 or Steam Community profile URL.');
+    inventoryProfile.focus();
+    return;
+  }
+  setInventoryMode('preview');
+  let previewed = false;
+  try {
+    const result = await requestInventory('/api/steam-inventory', { profile }, 'Could not preview the Steam inventory.');
+    if (!Array.isArray(result.items)) throw new Error('Could not preview the Steam inventory.');
+    showInventoryPreview(result.items);
+    previewed = true;
+  } catch (error) {
+    showInventoryError(error.message || 'Could not preview the Steam inventory.');
+  } finally {
+    setInventoryMode();
+    if (previewed) el('inventory-summary').focus();
+    else inventoryProfile.focus();
+  }
+});
+async function importInventoryRows(rows, initiator) {
+  if (inventoryMode) return;
+  trackInventoryRows();
+  const selected = rows.filter(row => !row.tracked);
+  if (!selected.length) return;
+  showInventoryError();
+  showInventoryResult();
+  const invalid = selected.find(row => !row.input.checkValidity());
+  if (invalid) {
+    showInventoryError(`Choose a whole quantity from 1 to ${counts.format(Number(invalid.input.max))} for ${invalid.name}.`);
+    invalid.input.focus();
+    invalid.input.reportValidity();
+    return;
+  }
+  const items = selected.map(row => ({ name: row.name, quantity: row.input.valueAsNumber }));
+  setInventoryMode('import', initiator);
+  let result;
+  try {
+    result = await requestInventory('/api/watchlist/import', { items }, 'Could not add the Steam inventory skins.');
+  } catch (error) {
+    showInventoryError(error.message || 'Could not add the Steam inventory skins.');
+  } finally {
+    if (result) for (const row of selected) row.tracked = true;
+    setInventoryMode();
+  }
+  if (!result) {
+    initiator.focus({ preventScroll: true });
+    return;
+  }
+  const added = `${counts.format(result.added)} ${result.added === 1 ? 'skin' : 'skins'} added.`;
+  const skipped = result.skipped ? ` ${counts.format(result.skipped)} already tracked.` : '';
+  actionMessage = `${added}${skipped}${result.added ? ' Refresh prices to check quotes.' : ''}`;
+  showInventoryResult(actionMessage);
+  const nextRows = inventoryRows.slice(inventoryRows.indexOf(selected[0]) + 1);
+  const next = nextRows.find(row => !row.tracked) ?? availableInventoryRows()[0];
+  if (next) next.input.focus();
+  else el('inventory-result').focus();
+  el('search').value = '';
+  await syncPending;
+  await sync();
+}
+
+inventoryAddButton.addEventListener('click', () => void importInventoryRows(availableInventoryRows(), inventoryAddButton));
+
 refreshButton.addEventListener('click', refreshPrices);
+window.addEventListener('hashchange', () => showSettingsPage(location.hash === '#settings' || !location.hash));
+el('steam-delay-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (steamDelay.disabled) return;
+  const steamRequestIntervalMs = Math.round(steamDelay.valueAsNumber * 1000);
+  steamDelaySaving = true;
+  steamDelay.disabled = true;
+  saveSteamDelay.disabled = true;
+  steamDelayStatus.textContent = 'Saving delay…';
+  try {
+    const response = await fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ steamRequestIntervalMs }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Could not save the delay.');
+    savedSteamInterval = result.steamRequestIntervalMs;
+    steamDelay.value = savedSteamInterval / 1000;
+    steamDelayStatus.textContent = `Saved. Steam requests are spaced at least ${savedSteamInterval / 1000} seconds apart.`;
+  } catch (error) {
+    steamDelayStatus.textContent = error.message || 'Could not save the delay.';
+  } finally {
+    steamDelaySaving = false;
+    steamDelay.disabled = false;
+    saveSteamDelay.disabled = false;
+  }
+});
 autoRefresh.addEventListener('click', () => {
   autoRefreshAt = autoRefreshAt ? 0 : Date.now() + AUTO_REFRESH_MS;
   try { sessionStorage.setItem(autoRefreshPreference, String(autoRefreshAt !== 0)); } catch {}
@@ -416,7 +703,18 @@ document.addEventListener('visibilitychange', () => {
   if ((autoRefreshAt || alertsEnabled) && document.visibilityState === 'visible') void sync();
 });
 el('search').addEventListener('input', render);
-for (const view of ['open', 'all']) el(view).addEventListener('click', () => { scope = view; render(); });
+highlightToggle.addEventListener('click', () => {
+  highlightingEnabled = !highlightingEnabled;
+  highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
+  try { sessionStorage.setItem(highlightingPreference, String(highlightingEnabled)); } catch {}
+  render();
+});
+highlightedOnlyToggle.addEventListener('click', () => {
+  highlightedOnly = !highlightedOnly;
+  highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
+  try { sessionStorage.setItem(highlightedOnlyPreference, String(highlightedOnly)); } catch {}
+  render();
+});
 for (const th of headings) th.querySelector('button').addEventListener('click', () => {
   const column = th.dataset.sort;
   ascending = sort === column ? !ascending : column === 'name';
@@ -424,11 +722,16 @@ for (const th of headings) th.querySelector('button').addEventListener('click', 
   render();
 });
 try {
+  highlightingEnabled = sessionStorage.getItem(highlightingPreference) !== 'false';
+  highlightedOnly = sessionStorage.getItem(highlightedOnlyPreference) === 'true';
   if (sessionStorage.getItem(autoRefreshPreference) === 'true') autoRefreshAt = Date.now() + AUTO_REFRESH_MS;
   const savedAlerts = sessionStorage.getItem(browserAlertsPreference);
   // The original toggle enabled both, so keep that setting on the first load.
   alertsEnabled = savedAlerts === null ? autoRefreshAt !== 0 : savedAlerts === 'true';
   if (savedAlerts === null) sessionStorage.setItem(browserAlertsPreference, String(alertsEnabled));
 } catch {}
+highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
+highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
 renderWatchStatus();
+showSettingsPage(location.hash === '#settings');
 sync();

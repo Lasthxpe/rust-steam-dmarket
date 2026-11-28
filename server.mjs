@@ -4,12 +4,14 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openWatchlist, WatchlistError } from './watchlist.mjs';
-import { dmarketQuotes, steamQuote, steamUrl } from './markets.mjs';
+import { dmarketQuotes, MarketError, setSteamRequestInterval, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
+import { steamInventory } from './steam-inventory.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
 
 const args = process.argv.slice(2);
 const dataPath = resolve(process.env.RUST_WATCHLIST_PATH ?? join(homedir(), '.rust-skin-dashboard', 'watchlist.json'));
 const watchlist = await openWatchlist(dataPath);
+setSteamRequestInterval(watchlist.steamRequestInterval());
 const port = Number(process.env.RUST_DASHBOARD_PORT ?? 4180);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Choose a valid RUST_DASHBOARD_PORT.');
 const host = '127.0.0.1';
@@ -26,9 +28,8 @@ const steamErrors = new Map();
 const targets = createTargetTracker();
 let active = null;
 let startedAt = null;
-let lastRefreshScope = null;
 let dmarketError = '';
-let steamLimitUntil = 0;
+let inventoryPending = false;
 
 function marketError(error, fallback) {
   return error.name === 'Error' && 'status' in error ? error.message : fallback;
@@ -49,7 +50,7 @@ async function refreshSteam(names) {
   const queue = names.toSorted((left, right) =>
     (steam.get(left)?.at ?? '').localeCompare(steam.get(right)?.at ?? ''));
   for (const [index, name] of queue.entries()) {
-    if (Date.now() < steamLimitUntil) {
+    if (steamRateLimited()) {
       markSteamLimited(queue.slice(index));
       break;
     }
@@ -58,7 +59,6 @@ async function refreshSteam(names) {
       steamErrors.delete(name);
     } catch (error) {
       if (error.status === 429) {
-        steamLimitUntil = Date.now() + 5 * 60_000;
         markSteamLimited(queue.slice(index));
         break;
       }
@@ -72,14 +72,13 @@ function markSteamLimited(names) {
   for (const name of names) steamErrors.set(name, 'Steam rate limited this refresh.');
 }
 
-async function refresh(scope) {
+async function refresh() {
   if (active) return;
   startedAt = new Date().toISOString();
-  lastRefreshScope = scope;
   active = { total: 0, completed: 0 };
   try {
     const rows = watchlist.items();
-    const names = rows.filter(row => scope === 'all' || row.open > 0).map(row => row.name);
+    const names = rows.map(row => row.name);
     active.total = names.length;
     if (names.length) await Promise.all([refreshDmarket(names), refreshSteam(names), targets.refresh(rows)]);
   } finally {
@@ -92,8 +91,8 @@ function snapshot() {
     rows: watchlist.items().map(row => ({ ...row, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
       dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
       target: targets.quote(row) })),
-    dmarketError, steamRateLimited: Date.now() < steamLimitUntil,
-    startedAt, lastRefreshScope, active, targets: targets.status(),
+    dmarketError, steamRateLimited: steamRateLimited(),
+    startedAt, active, targets: targets.status(), steamRequestIntervalMs: watchlist.steamRequestInterval(),
   };
 }
 
@@ -102,7 +101,7 @@ function json(response, status, result) {
   response.end(JSON.stringify(result));
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = 4096) {
   if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
     throw new WatchlistError('Use a JSON request body.', 415);
   }
@@ -110,9 +109,9 @@ async function readJson(request) {
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size <= 4096) chunks.push(chunk);
+    if (size <= maxBytes) chunks.push(chunk);
   }
-  if (size > 4096) throw new WatchlistError('Watchlist request is too large.', 413);
+  if (size > maxBytes) throw new WatchlistError('Request is too large.', 413);
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
@@ -137,6 +136,50 @@ async function updateWatchlist(request, response, id) {
   }
 }
 
+async function updateSettings(request, response) {
+  if (request.headers.origin !== origin) return json(response, 403, { error: 'Edit settings from the dashboard page.' });
+  try {
+    const input = await readJson(request);
+    const steamRequestIntervalMs = await watchlist.setSteamRequestInterval(input?.steamRequestIntervalMs);
+    setSteamRequestInterval(steamRequestIntervalMs);
+    return json(response, 200, { steamRequestIntervalMs });
+  } catch (error) {
+    if (error instanceof WatchlistError) return json(response, error.status, { error: error.message });
+    return json(response, 500, { error: 'Could not save settings.' });
+  }
+}
+
+async function previewInventory(request, response) {
+  try {
+    const input = await readJson(request);
+    if (inventoryPending) return json(response, 409, { error: 'A Steam inventory lookup is already running.' });
+    inventoryPending = true;
+    try {
+      const items = await steamInventory(input?.profile);
+      const tracked = new Set(watchlist.items().map(row => row.name));
+      return json(response, 200, { items: items.map(item => ({ ...item, tracked: tracked.has(item.name) })) });
+    } finally {
+      inventoryPending = false;
+    }
+  } catch (error) {
+    if (error instanceof WatchlistError || error instanceof MarketError) {
+      return json(response, error.status ?? 502, { error: error.message });
+    }
+    return json(response, 502, { error: 'Could not read the public Steam inventory.' });
+  }
+}
+
+async function importInventory(request, response) {
+  try {
+    const input = await readJson(request, 2 * 1024 * 1024);
+    const result = await watchlist.import(input?.items);
+    return json(response, 200, result);
+  } catch (error) {
+    if (error instanceof WatchlistError) return json(response, error.status, { error: error.message });
+    return json(response, 500, { error: 'Could not save the imported skins.' });
+  }
+}
+
 const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -144,14 +187,18 @@ const server = createServer(async (request, response) => {
   response.setHeader('Referrer-Policy', 'no-referrer');
   if (request.headers.host !== `${host}:${port}`) return json(response, 403, { error: 'Open the printed dashboard address.' });
   if (request.method === 'GET' && request.url === '/api/dashboard') return json(response, 200, snapshot());
+  if (request.method === 'PATCH' && request.url === '/api/settings') return updateSettings(request, response);
+  if (request.method === 'POST' && ['/api/steam-inventory', '/api/watchlist/import'].includes(request.url)) {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Import inventory from the dashboard page.' });
+    return request.url === '/api/steam-inventory' ? previewInventory(request, response) : importInventory(request, response);
+  }
   if (request.method === 'POST' && request.url === '/api/watchlist') return updateWatchlist(request, response, null);
   const watchlistId = request.url?.match(/^\/api\/watchlist\/([\da-f-]{36})$/)?.[1];
   if (watchlistId && ['PATCH', 'DELETE'].includes(request.method)) return updateWatchlist(request, response, watchlistId);
-  const refreshScope = request.url?.match(/^\/api\/refresh\?scope=(open|all)$/)?.[1];
-  if (request.method === 'POST' && refreshScope) {
+  if (request.method === 'POST' && request.url === '/api/refresh') {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Refresh from the dashboard page.' });
     if (active) return json(response, 409, { error: 'A refresh is already running.' });
-    void refresh(refreshScope).catch(error => { console.error('Refresh failed:', error.message); });
+    void refresh().catch(error => { console.error('Refresh failed:', error.message); });
     return json(response, 202, snapshot());
   }
   const asset = assets.get(request.url);
@@ -179,5 +226,5 @@ server.listen(port, host, () => {
   if (args.includes('--open')) {
     execFile('rundll32.exe', ['url.dll,FileProtocolHandler', origin], { windowsHide: true });
   }
-  void refresh('all').catch(error => { console.error('Refresh failed:', error.message); });
+  void refresh().catch(error => { console.error('Refresh failed:', error.message); });
 });

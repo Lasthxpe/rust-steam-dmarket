@@ -9,7 +9,7 @@
 </head>
 <body>
   <a class="skip-link" href="#watchlist">Skip to watchlist</a>
-  <main>
+  <main id="dashboard">
     <header class="top">
       <div>
         <p class="eyebrow">RUST / COMMUNITY MARKET</p>
@@ -17,14 +17,10 @@
       </div>
       <div class="refresh-controls">
         <button type="button" id="refresh" class="primary">Refresh prices</button>
-        <div class="refresh-options">
-          <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh every 10 min</button>
-          <button type="button" class="secondary" id="browser-alerts" aria-pressed="false">Browser alerts</button>
-        </div>
+        <a href="#settings" id="open-settings" class="secondary">Settings</a>
       </div>
     </header>
     <p class="status" id="status" role="status">Loading your watchlist…</p>
-    <p class="watch-status" id="watch-status" role="status" hidden></p>
     <section aria-label="Portfolio summary" class="summary">
       <div><span>Open skins</span><strong id="holdings">—</strong></div>
       <div><span>Open units</span><strong id="units">—</strong></div>
@@ -34,10 +30,13 @@
     <section class="panel" id="watchlist" aria-labelledby="watchlist-heading">
       <header class="panel-heading"><h2 id="watchlist-heading">Watchlist</h2></header>
       <div class="toolbar">
-        <button id="add-skin" type="button" class="primary">Add skin</button>
-        <div class="switch" role="group" aria-label="Portfolio view">
-          <button id="all" type="button" aria-pressed="true">All tracked</button>
-          <button id="open" type="button" aria-pressed="false">Open positions</button>
+        <div class="watchlist-actions">
+          <button id="add-skin" type="button" class="primary">Add skin</button>
+          <button id="open-inventory" type="button" class="secondary">Import Steam inventory</button>
+        </div>
+        <div class="watchlist-filters">
+          <button id="toggle-highlighting" type="button" class="secondary" aria-pressed="true">Highlight qualifying skins</button>
+          <button id="highlighted-only" type="button" class="secondary" aria-pressed="false">Highlighted only</button>
         </div>
         <label class="search">Search skins <input id="search" type="search" placeholder="Find a skin" autocomplete="off"></label>
       </div>
@@ -58,6 +57,33 @@
           <tbody id="prices"></tbody>
         </table>
       </div>
+    </section>
+  </main>
+  <main id="settings" class="settings-page" aria-labelledby="settings-title" hidden>
+    <header class="top">
+      <h1 id="settings-title" tabindex="-1">Settings</h1>
+      <a href="#" class="secondary">Back to dashboard</a>
+    </header>
+    <section class="panel settings-panel" aria-labelledby="steam-settings-title">
+      <h2 id="steam-settings-title">Steam requests</h2>
+      <form id="steam-delay-form">
+        <label for="steam-delay">Time between Steam requests (seconds)</label>
+        <small id="steam-delay-help">Defaults to 5 seconds. The minimum is 4 seconds to stay within 15 requests per minute.</small>
+        <div class="setting-controls">
+          <input id="steam-delay" type="number" min="4" max="2147483.647" step="0.001"
+            required aria-describedby="steam-delay-help steam-delay-status" disabled>
+          <button id="save-steam-delay" type="submit" class="primary" disabled>Save delay</button>
+        </div>
+        <p class="setting-status" id="steam-delay-status" role="status">Loading saved delay…</p>
+      </form>
+    </section>
+    <section class="panel settings-panel" aria-labelledby="watch-settings-title">
+      <h2 id="watch-settings-title">Refresh and alerts</h2>
+      <div class="setting-controls">
+        <button type="button" class="secondary" id="auto-refresh" aria-pressed="false">Auto refresh every 10 minutes</button>
+        <button type="button" class="secondary" id="browser-alerts" aria-pressed="false">Browser alerts</button>
+      </div>
+      <p class="setting-status" id="watch-status" role="status" hidden></p>
     </section>
   </main>
   <dialog id="skin-dialog" aria-labelledby="skin-dialog-title">
@@ -90,6 +116,28 @@
         <button id="cancel-remove-skin" type="button" class="secondary">Keep skin</button>
         <button id="remove-skin" type="button" class="remove-action">Remove skin</button>
       </div>
+    </div>
+  </dialog>
+  <dialog id="inventory-dialog" aria-labelledby="inventory-title">
+    <h2 id="inventory-title">Import Steam inventory</h2>
+    <form id="inventory-form" method="dialog" autocomplete="off">
+      <label for="inventory-profile">SteamID64 or Steam Community profile URL</label>
+      <input id="inventory-profile" type="text" required maxlength="500" spellcheck="false"
+        autocapitalize="none" aria-describedby="inventory-help">
+      <small id="inventory-help">Your Steam inventory must be public. Your profile identifier is used to look up the inventory.</small>
+      <div class="inventory-preview-actions">
+        <button id="inventory-preview-button" type="submit" class="secondary">Load inventory</button>
+      </div>
+    </form>
+    <p id="inventory-error" class="form-error" role="alert" hidden></p>
+    <div id="inventory-preview" hidden>
+      <p id="inventory-summary" role="status" tabindex="-1"></p>
+      <ul id="inventory-items" aria-label="Rust inventory items" tabindex="0"></ul>
+    </div>
+    <p id="inventory-result" class="inventory-result" role="status" tabindex="-1" hidden></p>
+    <div class="dialog-actions">
+      <button id="inventory-close" type="button" class="secondary">Close</button>
+      <button id="inventory-add" type="button" class="primary" hidden disabled>Add all</button>
     </div>
   </dialog>
 </body>
