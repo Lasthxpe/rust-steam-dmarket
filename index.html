@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101512">
   <title>Steam / DMarket Tracker</title>
-  <link rel="icon" href="/art/market-crate.webp" type="image/webp">
+  <link rel="icon" type="image/png" sizes="256x256" href="art/tracker-logo.png">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -13,13 +13,14 @@
   <a class="skip-link" id="skip-main" href="#watchlist">Skip to watchlist</a>
   <header class="masthead">
     <div class="masthead-inner">
-      <span class="brand"><span class="brand-mark" aria-hidden="true"></span>RUST</span>
+      <span class="brand"><img src="art/tracker-logo.png" width="40" height="40" alt="">RUST</span>
       <nav aria-label="Main navigation">
         <a href="#" id="nav-watchlist" aria-current="page">Watchlist</a>
         <a href="#settings" id="open-settings">Settings</a>
       </nav>
     </div>
   </header>
+  <p class="page" id="preference-error" role="alert" hidden></p>
 
   <main id="dashboard" class="page">
     <section class="overview" aria-labelledby="dashboard-title">
@@ -64,6 +65,7 @@
               <select id="sort-column">
                 <option value="name">Skin name</option><option value="ask">Steam ask</option><option value="bid">Steam bid</option>
                 <option value="dmarket">DMarket ask</option><option value="target">DMarket target</option>
+                <option value="askSpread">Ask spread</option>
                 <option value="usd">Entry / unit</option><option value="open">Open qty</option><option value="targetSale">DMarket instant sell</option>
               </select>
               <button id="sort-direction" type="button" class="quiet">A to Z</button>
@@ -89,6 +91,7 @@
               <th scope="col" role="columnheader" data-sort="bid"><button type="button">Steam bid <small>Highest buy order</small></button></th>
               <th scope="col" role="columnheader" data-sort="dmarket"><button type="button">DMarket ask <small>Lowest listing</small></button></th>
               <th scope="col" role="columnheader" data-sort="target"><button type="button">DMarket target <small>Highest buy order</small></button></th>
+              <th scope="col" role="columnheader" data-sort="askSpread"><button type="button">Ask spread <small>vs Steam ask</small></button></th>
               <th scope="col" role="columnheader" data-sort="usd"><button type="button">Entry / unit <small>Price paid</small></button></th>
               <th scope="col" role="columnheader" data-sort="open"><button type="button">Open qty <small>Units owned</small></button></th>
               <th scope="col" role="columnheader" data-sort="targetSale"><button type="button">DMarket instant sell <small>Units filled · Before fees</small></button></th>
@@ -100,8 +103,8 @@
       <details class="price-guide">
         <summary>Price guide</summary>
         <dl>
-          <div><dt>Ask and bid</dt><dd>An ask is the lowest price a seller lists. A bid is the highest price a buyer offers. DMarket calls a bid a target.</dd></div>
-          <div><dt>Qualifying skins</dt><dd>A skin qualifies when its DMarket target reaches at least 75% of its Steam ask. You can highlight it even without an entry price.</dd></div>
+          <div><dt>Ask and bid</dt><dd>An ask is the lowest price a seller lists. A bid is the highest price a buyer offers. DMarket calls a bid a target. The ask spread shows how far DMarket’s ask is above (+) or below (−) Steam’s ask.</dd></div>
+          <div><dt>Qualifying skins</dt><dd>A skin qualifies when its DMarket target reaches at least <span id="guide-highlight-percent">75</span>% of its Steam ask, even without an entry price. You can change the threshold in Settings.</dd></div>
           <div><dt>DMarket instant sell</dt><dd>The estimate fills your unlocked units against available buy orders, highest first. It shows how many would sell and the total before fees.</dd></div>
         </dl>
       </details>
@@ -149,6 +152,17 @@
     </section>
     <section class="panel settings-panel" aria-labelledby="watchlist-settings-title">
       <h2 id="watchlist-settings-title">Watchlist</h2>
+      <form id="highlight-threshold-form" class="setting-row">
+        <div>
+          <label for="highlight-threshold">Highlight threshold (%)</label>
+          <p id="highlight-threshold-help">Minimum DMarket target as a percentage of the Steam ask. At the default of 75%, a $10 Steam ask needs a target of $7.50 or more.</p>
+        </div>
+        <div class="setting-controls">
+          <input id="highlight-threshold" type="number" min="0" step="any" value="75" required aria-describedby="highlight-threshold-help">
+          <button type="submit" class="secondary">Save threshold</button>
+        </div>
+        <p id="highlight-threshold-status" class="setting-status" role="status" hidden></p>
+      </form>
       <div class="setting-row">
         <div><h3>Reset watchlist</h3><p>Remove all saved skins, quantities, entry prices and cached quotes.</p></div>
         <button id="open-reset-watchlist" type="button" class="remove-action">Reset watchlist</button>

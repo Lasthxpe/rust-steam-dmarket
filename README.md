@@ -1,3 +1,5 @@
+<img src="art/tracker-logo.png" width="80" height="80" alt="">
+
 # rust-steam-dmarket
 
 The tool is intended for comparing Rust skin prices between the Steam Community Market (SCM) and DMarket as prices change.
@@ -7,10 +9,11 @@ The tool is in active development. The end goal is to build a tracker that compa
 ## Features
 
 - Shows SCM's best ask and bid, and DMarket's best ask and bid (target). Prices are shown in USD.
+- Shows the ask spread for each skin. A $10 Steam ask and an $8 DMarket ask give a spread of −20%. Click **Ask spread** to sort the watchlist.
 - Lets you keep a personal watchlist of skins and optionally add your entry price and the quantity you hold.
 - Lets you load a public Steam Rust inventory, adjust quantities, and add skins individually or in bulk.
 - Estimates how much you'd get if you sold your holdings to DMarket targets, starting with the highest bid and checking how many units each bid can fill. The estimate excludes known trade-locked units and is before fees.
-- Highlights skins when the best DMarket bid is at least 75% of the best SCM ask. Use **Highlight qualifying skins** to toggle row styling and **Highlighted only** to show just the skins that meet the rule. Refreshes and browser alerts check the full watchlist. Auto-refresh and browser alerts have separate controls.
+- By default, highlights skins when the best DMarket bid is at least 75% of the best SCM ask. Change **Highlight threshold (%)** under **Settings → Watchlist** to use a different percentage. Saving it updates the watchlist right away. **Highlight qualifying skins**, **Highlighted only**, and browser alerts all use the same threshold. Alerts check the full watchlist for new matches when prices refresh.
 
 ## How to run it
 
@@ -41,6 +44,8 @@ If Steam can’t confirm a trade lock, the preview still shows the units it coul
 Open **Settings** to turn on **Auto refresh** or browser alerts. The auto-refresh interval defaults to 10 minutes. Enter a different interval and click **Save interval** to change it. Keep the dashboard tab and local server open, and allow browser notifications when prompted. The first completed check sets the baseline for alerts.
 
 The auto-refresh countdown starts when the current refresh finishes, including when you refresh manually. If the full interval has already passed since the last refresh finished when you turn on **Auto refresh**, the tool starts a refresh right away.
+
+The tracker saves your refresh interval, auto-refresh and browser alert switches, Steam request delay, highlight settings, and sort order with your watchlist. You can close the browser and stop the server. When you reopen the tracker, it picks up those settings again. Resetting the watchlist keeps them too. If you switch browsers, allow notifications in the new browser to keep receiving alerts.
 
 If port 4180 is occupied, set `RUST_DASHBOARD_PORT` to an available port and open the address printed in the console.
 

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { DEFAULT_STEAM_REQUEST_INTERVAL_MS, isSteamRequestInterval } from './settings.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { DEFAULT_STEAM_REQUEST_INTERVAL_MS, isDashboardPreferences, isSteamRequestInterval } from './settings.mjs';
 import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
 import { isItemIconUrl } from './steam-listing.mjs';
 
@@ -75,6 +76,13 @@ function withTradeLocks(row, locks) {
   return Object.freeze(locks.length ? { ...row, tradeLocks: Object.freeze(locks) } : row);
 }
 
+function validatedPreferences(input, referenceTime) {
+  if (!isDashboardPreferences(input, referenceTime)) throw new WatchlistError('Invalid dashboard preferences.', 400);
+  const result = { ...input };
+  if (result.sortOrder) result.sortOrder = Object.freeze({ ...result.sortOrder });
+  return Object.freeze(result);
+}
+
 async function readWatchlist(path) {
   try {
     const data = JSON.parse(await readFile(path, 'utf8'));
@@ -91,9 +99,13 @@ async function readWatchlist(path) {
     });
     const steamRequestIntervalMs = data.steamRequestIntervalMs ?? DEFAULT_STEAM_REQUEST_INTERVAL_MS;
     if (!isSteamRequestInterval(steamRequestIntervalMs)) throw new Error('Invalid Steam request delay');
-    return { rows: Object.freeze(rows), steamRequestIntervalMs };
+    // Check stored durations independently of today's date so valid watchlist files cannot age out.
+    const preferences = validatedPreferences(data.preferences === undefined ? {} : data.preferences, 0);
+    return { rows: Object.freeze(rows), steamRequestIntervalMs, preferences };
   } catch (error) {
-    if (error.code === 'ENOENT') return { rows: Object.freeze([]), steamRequestIntervalMs: DEFAULT_STEAM_REQUEST_INTERVAL_MS };
+    if (error.code === 'ENOENT') {
+      return { rows: Object.freeze([]), steamRequestIntervalMs: DEFAULT_STEAM_REQUEST_INTERVAL_MS, preferences: Object.freeze({}) };
+    }
     throw new Error('Could not read the local watchlist. Check the data file before restarting.', { cause: error });
   }
 }
@@ -158,6 +170,16 @@ export async function openWatchlist(path) {
 
   return {
     items: () => data.rows,
+    preferences: () => data.preferences,
+    setPreferences: (input, { onlyMissing = false } = {}) => {
+      const changes = validatedPreferences(input);
+      return commit(current => {
+        const previous = current.preferences;
+        const preferences = Object.freeze(onlyMissing ? { ...changes, ...previous } : { ...previous, ...changes });
+        if (isDeepStrictEqual(previous, preferences)) return [current, previous];
+        return [{ ...current, preferences }, preferences];
+      });
+    },
     steamRequestInterval: () => data.steamRequestIntervalMs,
     setSteamRequestInterval: value => {
       if (!isSteamRequestInterval(value)) throw new WatchlistError('Enter a Steam request delay of at least 4 seconds within the allowed range.', 400);

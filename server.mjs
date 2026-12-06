@@ -24,6 +24,8 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/highlight-watch.mjs', ['highlight-watch.mjs', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/favicon.ico', ['art/favicon.ico', 'image/vnd.microsoft.icon']],
+  ['/art/tracker-logo.png', ['art/tracker-logo.png', 'image/png']],
   ['/art/market-crate.webp', ['art/market-crate.webp', 'image/webp']],
 ]);
 const steam = new Map();
@@ -153,6 +155,7 @@ function snapshot() {
     steamRateLimited: steamRateLimited(),
     startedAt, completedAt, active: active?.progress ?? null, targets: targets.status(),
     steamRequestIntervalMs: watchlist.steamRequestInterval(),
+    preferences: watchlist.preferences(),
   };
 }
 
@@ -205,7 +208,15 @@ async function updateSettings(request, response) {
   if (request.headers.origin !== origin) return json(response, 403, { error: 'Edit settings from the dashboard page.' });
   try {
     const input = await readJson(request);
-    const steamRequestIntervalMs = await watchlist.setSteamRequestInterval(input?.steamRequestIntervalMs);
+    const keys = Object.keys(input ?? {});
+    if (keys.length !== 1) throw new WatchlistError('Choose one settings update.', 400);
+    const [key] = keys;
+    if (key === 'preferences' || key === 'initialPreferences') {
+      const preferences = await watchlist.setPreferences(input[key], { onlyMissing: key === 'initialPreferences' });
+      return json(response, 200, { preferences });
+    }
+    if (key !== 'steamRequestIntervalMs') throw new WatchlistError('Unknown dashboard setting.', 400);
+    const steamRequestIntervalMs = await watchlist.setSteamRequestInterval(input.steamRequestIntervalMs);
     setSteamRequestInterval(steamRequestIntervalMs);
     return json(response, 200, { steamRequestIntervalMs });
   } catch (error) {

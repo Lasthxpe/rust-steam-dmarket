@@ -40,8 +40,6 @@ button, a, input, summary, select { -webkit-tap-highlight-color: transparent; }
 .masthead-inner, .page, .dashboard-credit { max-width: var(--width); margin-inline: auto; padding-inline: var(--gutter); }
 .masthead-inner { display: flex; align-items: center; min-height: 61px; gap: 32px; }
 .brand { display: inline-flex; align-items: center; font-weight: 780; letter-spacing: .14em; font-size: .94rem; gap: 11px; }
-.brand-mark, .collection-mark { display: inline-block; position: relative; width: 29px; height: 31px; background: var(--green); clip-path: polygon(50% 0, 97% 25%, 97% 74%, 50% 100%, 3% 74%, 3% 25%); }
-.brand-mark::after, .collection-mark::after { content: ""; position: absolute; inset: 3px; background: var(--inset); clip-path: polygon(50% 1%, 85% 21%, 50% 41%, 15% 21%, 50% 1%, 50% 0, 0 22%, 0 28%, 43% 52%, 43% 94%, 8% 73%, 8% 29%, 0 25%, 0 78%, 50% 100%, 100% 77%, 100% 25%, 92% 29%, 92% 73%, 57% 94%, 57% 52%, 100% 27%, 100% 23%); }
 nav { align-self: stretch; display: flex; gap: 6px; }
 nav a { display: grid; place-items: center; position: relative; padding: 0 14px; color: var(--muted); text-decoration: none; font-size: .9rem; font-weight: 600; }
 nav a:hover { color: var(--ink); }
@@ -145,8 +143,8 @@ tr.target-match > th { box-shadow: inset 3px 0 #68db96; }
 .empty-state { padding: 34px 20px; display: grid; justify-items: center; gap: 9px; text-align: center; }
 .empty-state h3 { font-size: 1.3rem; letter-spacing: -.025em; }
 .empty-state p { color: var(--muted); font-size: .94rem; }
-.collection-mark { width: 40px; height: 44px; margin-bottom: 4px; background: #86c79f; }
-.collection-mark::after { background: var(--surface); }
+.collection-mark { display: inline-block; position: relative; width: 40px; height: 44px; margin-bottom: 4px; background: #86c79f; clip-path: polygon(50% 0, 97% 25%, 97% 74%, 50% 100%, 3% 74%, 3% 25%); }
+.collection-mark::after { content: ""; position: absolute; inset: 3px; background: var(--surface); clip-path: polygon(50% 1%, 85% 21%, 50% 41%, 15% 21%, 50% 1%, 50% 0, 0 22%, 0 28%, 43% 52%, 43% 94%, 8% 73%, 8% 29%, 0 25%, 0 78%, 50% 100%, 100% 77%, 100% 25%, 92% 29%, 92% 73%, 57% 94%, 57% 52%, 100% 27%, 100% 23%); }
 .watchlist:has(#watchlist-empty:not([hidden])) { grid-template-columns: 1fr; }
 .watchlist:has(#watchlist-empty:not([hidden])) .watchlist-heading { grid-row: 1; }
 .watchlist:has(#watchlist-empty:not([hidden])) .refresh-row { margin-block: 3px 0; }
@@ -234,7 +232,8 @@ dialog input + small { display: block; margin-top: 6px; }
   .edit-skin { min-height: 36px; }
   .mobile-label { display: block; color: var(--muted); font-size: .76rem; font-weight: 460; line-height: 1.4; }
   td { overflow-wrap: anywhere; }
-  tbody td:nth-child(6), tbody td:nth-child(7) { border-top: 1px solid var(--line); }
+  tbody td.ask-spread { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+  tbody td.ask-spread + td, tbody td.ask-spread + td + td { border-top: 1px solid var(--line); }
   tbody td:last-child { grid-column: 1 / -1; padding: 9px 0 2px; border-top: 1px solid var(--line); }
 }
 @media (max-width: 700px) {

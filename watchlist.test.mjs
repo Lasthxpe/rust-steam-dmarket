@@ -43,6 +43,57 @@ test('invalid saved data is rejected', async t => {
   await assert.rejects(openWatchlist(path), /Could not read the local watchlist/);
 });
 
+test('preferences migrate once per field, merge with concurrent edits, and survive reset and restart', async t => {
+  const path = await fixture(t);
+  await writeFile(path, '{"version":1,"rows":[]}');
+  const store = await openWatchlist(path);
+  assert.deepEqual(store.preferences(), {});
+  const sortOrder = { column: 'targetSale', ascending: false };
+  const changes = {
+    autoRefreshEnabled: false, alertsEnabled: true, highlightedOnly: true, highlightPercent: 0, sortOrder,
+  };
+  const [saved, initialized, item] = await Promise.all([
+    store.setPreferences(changes),
+    store.setPreferences({ autoRefreshEnabled: true, autoRefreshIntervalMs: 75_000, highlightingEnabled: false }, { onlyMissing: true }),
+    store.add({ name: 'Test Skin' }),
+    store.setSteamRequestInterval(6000),
+  ]);
+  assert.deepEqual(saved, changes);
+  assert.deepEqual(initialized, { ...changes, autoRefreshIntervalMs: 75_000, highlightingEnabled: false });
+  const reopened = await openWatchlist(path);
+  assert.deepEqual(reopened.items(), [item]);
+  assert.deepEqual(reopened.preferences(), initialized);
+  assert.equal(reopened.steamRequestInterval(), 6000);
+  const update = { highlightedOnly: false, highlightPercent: 82.5, sortOrder: { column: 'askSpread', ascending: true } };
+  await Promise.all([reopened.setPreferences(update), reopened.reset()]);
+  const afterReset = await openWatchlist(path);
+  assert.deepEqual(afterReset.items(), []);
+  assert.deepEqual(afterReset.preferences(), { ...initialized, ...update });
+  assert.equal(afterReset.steamRequestInterval(), 6000);
+});
+
+test('invalid preferences are rejected as a unit and invalid saved values are detected', async t => {
+  const path = await fixture(t);
+  const store = await openWatchlist(path);
+  await store.setPreferences({ alertsEnabled: false });
+  for (const invalid of [
+    null, [], { other: 'x' }, { alertsEnabled: 'true' }, { autoRefreshIntervalMs: 59_999 },
+    { autoRefreshIntervalMs: Number.MAX_SAFE_INTEGER }, { highlightPercent: -1 }, { highlightPercent: Infinity },
+    { sortOrder: { column: 'different', ascending: true } }, { sortOrder: { column: 'usd' } },
+    { sortOrder: { column: 'ask', ascending: false, extra: true } }, { alertsEnabled: true, highlightedOnly: 1 },
+    JSON.parse('{"__proto__":true}'),
+  ]) {
+    assert.throws(() => store.setPreferences(invalid), { status: 400 });
+  }
+  assert.deepEqual((await openWatchlist(path)).preferences(), { alertsEnabled: false });
+  // A duration accepted in the past must never make the rest of the watchlist unreadable.
+  const historical = { autoRefreshIntervalMs: 8_640_000_000_000_000 - Date.now() + 1000 };
+  await writeFile(path, JSON.stringify({ version: 1, rows: [], preferences: historical }));
+  assert.deepEqual((await openWatchlist(path)).preferences(), historical);
+  await writeFile(path, '{"version":1,"rows":[],"preferences":{"highlightPercent":"75"}}');
+  await assert.rejects(openWatchlist(path), /Could not read the local watchlist/);
+});
+
 test('Steam request delay defaults for older watchlists and persists alongside concurrent edits', async t => {
   const path = await fixture(t);
   await writeFile(path, '{"version":1,"rows":[]}');

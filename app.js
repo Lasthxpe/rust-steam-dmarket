@@ -1,4 +1,4 @@
-import { createHighlightWatch } from './highlight-watch.mjs';
+import { createHighlightWatch, meetsHighlightThreshold } from './highlight-watch.mjs';
 
 const el = id => document.getElementById(id);
 const dashboardTitle = document.title;
@@ -28,6 +28,8 @@ const resetWatchlistCancel = el('cancel-reset-watchlist');
 const resetWatchlistError = el('reset-watchlist-error');
 const highlightToggle = el('toggle-highlighting');
 const highlightedOnlyToggle = el('highlighted-only');
+const highlightThresholdInput = el('highlight-threshold');
+const highlightThresholdStatus = el('highlight-threshold-status');
 const addSkinButton = el('add-skin');
 const inventoryDialog = el('inventory-dialog');
 const inventoryProfile = el('inventory-profile');
@@ -42,15 +44,19 @@ const skinEntry = el('skin-entry');
 const skinQuantity = el('skin-quantity');
 const removeConfirmation = el('remove-confirmation');
 const startRemoveButton = el('start-remove-skin');
-const highlightWatch = createHighlightWatch();
-const autoRefreshPreference = 'rust-skins-auto-refresh';
-const autoRefreshIntervalPreference = 'rust-skins-auto-refresh-interval-ms';
+const highlightWatch = createHighlightWatch(qualifiesForHighlight);
 const minuteMs = 60_000;
 const defaultAutoRefreshInterval = 10 * minuteMs;
-const browserAlertsPreference = 'rust-skins-browser-alerts';
-const highlightingPreference = 'rust-skins-highlighting';
-const highlightedOnlyPreference = 'rust-skins-highlighted-only';
-const targetToSteamAskThreshold = 0.75;
+const defaultHighlightPercent = 75;
+const preferenceControls = [
+  autoRefresh, browserAlerts, highlightToggle, highlightedOnlyToggle, sortColumn, sortDirection, el('clear-filters'),
+  ...headings.map(heading => heading.querySelector('button')),
+  ...el('auto-refresh-interval-form').elements, ...el('highlight-threshold-form').elements,
+];
+let preferencesLoaded = false;
+let preferenceChanges = 0;
+let preferenceSaving = false;
+let highlightPercent = defaultHighlightPercent;
 const retrySkinIconAt = new Map();
 let sort = 'name';
 let ascending = true;
@@ -113,17 +119,28 @@ function dmarketError(row) {
   return row.dmarketError ?? state.dmarketError;
 }
 
-function targetMatchRatio(row) {
+function targetToAskRatio(row) {
   const ask = row.steam?.ask;
   const bid = targetQuote(row)?.bid;
   if (row.steamError || (!row.target.market && dmarketError(row)) || bid == null || !(ask > 0)) return null;
-  const ratio = bid / ask;
-  return ratio + Number.EPSILON >= targetToSteamAskThreshold ? ratio : null;
+  return bid / ask;
+}
+
+function askSpread(row) {
+  const steamAsk = row.steam?.ask;
+  const dmarketAsk = row.dmarket?.ask;
+  if (row.steamError || dmarketError(row) || !(steamAsk > 0) || !(dmarketAsk > 0)) return null;
+  return (dmarketAsk - steamAsk) / steamAsk;
+}
+
+function qualifiesForHighlight(ratio) {
+  return meetsHighlightThreshold(ratio, highlightPercent);
 }
 
 function sortValue(row) {
   if (sort === 'usd') return row.entryPrice;
   if (sort === 'dmarket') return row.dmarket?.ask;
+  if (sort === 'askSpread') return askSpread(row);
   if (sort === 'target') return targetQuote(row)?.bid;
   if (sort === 'targetSale') return row.target.sale?.grossCents;
   if (sort === 'ask' || sort === 'bid') return row.steam?.[sort];
@@ -174,8 +191,8 @@ function targetPriceCell(tr, row) {
   const sourceError = row.target.market ? '' : dmarketError(row);
   const td = quoteCell(tr, 'target', quote, 'bid', sourceError, 'No DMarket target returned');
   if (!highlightingEnabled) return;
-  const ratio = targetMatchRatio(row);
-  if (ratio === null) return;
+  const ratio = targetToAskRatio(row);
+  if (!qualifiesForHighlight(ratio)) return;
   tr.classList.add('target-match');
   const comparison = document.createElement('small');
   comparison.className = 'target-comparison';
@@ -237,6 +254,10 @@ function priceRow(row) {
   const marketError = dmarketError(row);
   quoteCell(tr, 'dmarket', row.dmarket, 'ask', marketError, 'No DMarket listing returned');
   targetPriceCell(tr, row);
+  const spread = askSpread(row);
+  const spreadCell = cell(tr, 'askSpread', spread === null ? null : signedPercent.format(spread),
+    spread === null ? 'Requires a current ask from both markets.' : 'DMarket ask compared with Steam ask');
+  spreadCell.classList.add('ask-spread');
   cell(tr, 'usd', row.entryPrice == null ? null : entryUsd.format(row.entryPrice), 'Entry price per unit');
   const quantity = cell(tr, 'open', counts.format(row.open));
   if (row.lockedQuantity) {
@@ -256,7 +277,7 @@ function renderRows(rows) {
   let next = tbody.firstElementChild;
   for (const row of rows) {
     // Polls update individual prices. Keep unchanged controls and thumbnails mounted.
-    const signature = JSON.stringify([row, highlightingEnabled, state.dmarketError]);
+    const signature = JSON.stringify([row, highlightingEnabled, highlightPercent, state.dmarketError]);
     let entry = renderedRows.get(row.id);
     if (entry?.signature !== signature) {
       const tr = priceRow(row);
@@ -322,7 +343,7 @@ function render() {
   const query = el('search').value.trim().toLowerCase();
   const positions = state.rows.filter(row => row.open > 0);
   const visible = state.rows.filter(row => row.name.toLowerCase().includes(query)
-    && (!highlightedOnly || targetMatchRatio(row) !== null));
+    && (!highlightedOnly || qualifiesForHighlight(targetToAskRatio(row))));
   const units = positions.reduce((sum, row) => sum + row.open, 0);
   const priced = positions.filter(row => row.entryPrice != null);
   const covered = priced.reduce((sum, row) => sum + row.open, 0);
@@ -356,24 +377,125 @@ function render() {
   renderRows(visible.toSorted(compare));
 }
 
-function saveAutoRefreshDeadline(deadline) {
-  autoRefreshAt = deadline;
-  const preference = autoRefreshNeedsDeadline ? 'true' : String(deadline || false);
-  try { sessionStorage.setItem(autoRefreshPreference, preference); } catch {}
-}
-
 function validAutoRefreshInterval(interval) {
   return Number.isSafeInteger(interval) && interval >= minuteMs
     && Number.isFinite(new Date(Date.now() + interval).valueOf());
 }
 
-function applyAutoRefreshInterval(interval) {
-  if (autoRefreshAt && interval !== autoRefreshInterval) {
-    saveAutoRefreshDeadline(autoRefreshAt + interval - autoRefreshInterval);
+async function patchPreferences(key, changes) {
+  const response = await fetch('/api/settings', {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ [key]: changes }), keepalive: true,
+  });
+  const result = await response.json();
+  if (!response.ok || !result.preferences) throw new Error(result.error || 'Could not save dashboard settings.');
+  return result.preferences;
+}
+
+async function migrateBrowserPreferences(saved) {
+  const legacy = {};
+  const oldKeys = [];
+  function read(area, name) {
+    try {
+      const storage = window[area];
+      const key = 'rust-skins-' + name;
+      const value = storage.getItem(key);
+      if (value !== null) oldKeys.push([storage, key]);
+      return value;
+    } catch { return null; }
   }
-  autoRefreshInterval = interval;
-  autoRefreshMinutes.value = interval / minuteMs;
-  renderWatchStatus();
+  const interval = Number(read('localStorage', 'auto-refresh-interval-ms'));
+  if (validAutoRefreshInterval(interval)) legacy.autoRefreshIntervalMs = interval;
+  const percent = read('localStorage', 'highlight-threshold-percent');
+  if (percent?.trim() && Number.isFinite(Number(percent)) && Number(percent) >= 0) legacy.highlightPercent = Number(percent);
+  const auto = read('sessionStorage', 'auto-refresh');
+  if (auto === 'false') legacy.autoRefreshEnabled = false;
+  if (auto === 'true' || (Number.isSafeInteger(Number(auto)) && Number(auto) > 0)) legacy.autoRefreshEnabled = true;
+  for (const [name, field] of [
+    ['browser-alerts', 'alertsEnabled'], ['highlighting', 'highlightingEnabled'], ['highlighted-only', 'highlightedOnly'],
+  ]) {
+    const value = read('sessionStorage', name);
+    if (value === 'true' || value === 'false') legacy[field] = value === 'true';
+  }
+  // The earliest auto-refresh switch also turned alerts on.
+  if (legacy.autoRefreshEnabled && legacy.alertsEnabled === undefined) legacy.alertsEnabled = true;
+  if (Object.keys(legacy).some(key => !Object.hasOwn(saved, key))) {
+    saved = await patchPreferences('initialPreferences', legacy);
+  }
+  for (const [storage, key] of oldKeys) {
+    try { storage.removeItem(key); } catch {}
+  }
+  return saved;
+}
+
+function applyPreferences(saved) {
+  const interval = saved.autoRefreshIntervalMs ?? defaultAutoRefreshInterval;
+  if (!preferencesLoaded || interval !== autoRefreshInterval) {
+    if (autoRefreshAt) autoRefreshAt += interval - autoRefreshInterval;
+    autoRefreshInterval = interval;
+    autoRefreshMinutes.value = interval / minuteMs;
+    autoRefreshIntervalStatus.hidden = true;
+  }
+  const enabled = saved.autoRefreshEnabled ?? false;
+  if (enabled !== Boolean(autoRefreshAt)) {
+    autoRefreshNeedsDeadline = enabled;
+    autoRefreshAt = enabled ? Date.now() + interval : 0;
+    autoRefreshRetryAt = 0;
+  }
+  if (alertsEnabled !== (saved.alertsEnabled ?? false)) {
+    alertsEnabled = saved.alertsEnabled ?? false;
+    highlightWatch.reset();
+    notificationFailed = false;
+  }
+  const percent = saved.highlightPercent ?? defaultHighlightPercent;
+  if (!preferencesLoaded || highlightPercent !== percent) {
+    highlightPercent = percent;
+    highlightThresholdInput.value = String(percent);
+    setText(el('guide-highlight-percent'), String(percent));
+    highlightThresholdStatus.hidden = true;
+  }
+  highlightingEnabled = saved.highlightingEnabled ?? true;
+  highlightedOnly = saved.highlightedOnly ?? false;
+  highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
+  highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
+  sort = saved.sortOrder?.column ?? 'name';
+  ascending = saved.sortOrder?.ascending ?? true;
+}
+
+function disablePreferenceControls(disabled) {
+  for (const control of preferenceControls) control.disabled = disabled;
+}
+
+function showPreferenceError(message) {
+  const error = el('preference-error');
+  setText(error, message);
+  error.hidden = !message;
+}
+
+async function savePreferences(changes) {
+  if (!preferencesLoaded || preferenceSaving) return false;
+  const focused = document.activeElement;
+  preferenceSaving = true;
+  disablePreferenceControls(true);
+  showPreferenceError('');
+  try {
+    applyPreferences(await patchPreferences('preferences', changes));
+    reportHighlights();
+    return true;
+  } catch {
+    showPreferenceError('Your settings could not be saved. Check that the dashboard server is running and try again.');
+    return false;
+  } finally {
+    preferenceSaving = false;
+    preferenceChanges++;
+    disablePreferenceControls(false);
+    render();
+    renderWatchStatus();
+    if (document.activeElement === document.body && preferenceControls.includes(focused)) {
+      focused.focus({ preventScroll: true });
+    }
+    void sync();
+  }
 }
 
 function alignAutoRefreshDeadline(completedAt) {
@@ -381,9 +503,9 @@ function alignAutoRefreshDeadline(completedAt) {
   const deadline = Date.parse(completedAt) + autoRefreshInterval;
   if (autoRefreshNeedsDeadline) {
     autoRefreshNeedsDeadline = false;
-    saveAutoRefreshDeadline(Number.isFinite(deadline) ? deadline : Date.now() + autoRefreshInterval);
+    autoRefreshAt = Number.isFinite(deadline) ? deadline : Date.now() + autoRefreshInterval;
   } else if (deadline > autoRefreshAt) {
-    saveAutoRefreshDeadline(deadline);
+    autoRefreshAt = deadline;
   }
 }
 
@@ -401,12 +523,14 @@ function renderWatchStatus() {
       : permission === 'denied' ? 'Notifications are blocked. Allow them for this site in your browser settings.'
         : 'Allow notifications in your browser to receive alerts.';
   const next = Math.max(autoRefreshAt, autoRefreshRetryAt);
+  const nextDate = new Date(next);
   const deadline = !autoRefreshAt ? ''
     : state && state.completedAt === undefined ? 'Restart the dashboard server to use the updated auto refresh timer.'
     : state && !state.rows.length ? 'Auto refresh is waiting for your first skin.'
     : refreshInProgress() ? 'Auto refresh countdown starts when this refresh finishes.'
     : autoRefreshNeedsDeadline ? 'Checking when the last refresh finished…'
-    : next > Date.now() ? `Next auto refresh at ${time.format(new Date(next))}`
+    : Number.isNaN(nextDate.getTime()) ? 'The next auto refresh is beyond the supported calendar range.'
+    : next > Date.now() ? `Next auto refresh at ${time.format(nextDate)}`
       : 'Auto refresh due';
   setText(status, [deadline, alertsEnabled && alerts].filter(Boolean).join(' · '));
   status.hidden = !status.textContent;
@@ -457,14 +581,18 @@ function reportHighlights() {
     if (row.steamError || !(Date.parse(row.steam?.at) >= start)) continue;
     const timestamp = row.target.market?.checkedAt ??
       (dmarketError(row) ? NaN : Date.parse(row.dmarket?.at));
-    if (timestamp >= start) matches.push([row.name, targetMatchRatio(row) !== null]);
+    if (timestamp >= start) matches.push([row.name, targetToAskRatio(row)]);
   }
   const added = highlightWatch.observe(state.startedAt, matches, rows.map(row => row.name));
   if (!added.length || globalThis.Notification?.permission !== 'granted') return;
   try {
     const title = added.length === 1 ? 'New highlighted Rust skin' : `${added.length} newly highlighted Rust skins`;
     const remaining = added.length > 4 ? ` and ${added.length - 4} more` : '';
-    const notification = new Notification(title, { body: added.slice(0, 4).join(', ') + remaining });
+    const notification = new Notification(title, {
+      body: added.slice(0, 4).join(', ') + remaining,
+      icon: '/art/tracker-logo.png',
+      tag: `rust-skins-highlight-${state.startedAt}`,
+    });
     notification.onclick = () => { window.focus(); notification.close(); };
     notificationFailed = false;
   } catch {
@@ -484,10 +612,27 @@ function sync() {
 
 async function readDashboard() {
   clearTimeout(polling);
+  const revision = preferenceChanges;
   try {
     const response = await fetch('/api/dashboard');
     if (!response.ok) throw new Error();
     state = await response.json();
+    if (!state.preferences) {
+      showPreferenceError('Restart the dashboard server to load your saved settings.');
+    } else if (!preferenceSaving && revision === preferenceChanges) {
+      if (preferencesLoaded) {
+        applyPreferences(state.preferences);
+      } else {
+        try {
+          applyPreferences(await migrateBrowserPreferences(state.preferences));
+          preferencesLoaded = true;
+          disablePreferenceControls(false);
+          showPreferenceError('');
+        } catch {
+          showPreferenceError('Could not move your existing settings to the watchlist file. The dashboard will retry.');
+        }
+      }
+    }
     if (state.completedAt !== undefined && !refreshInProgress()) alignAutoRefreshDeadline(state.completedAt);
     if (state.steamRequestIntervalMs === undefined) {
       setText(steamDelayStatus, 'Restart the dashboard server to load Steam request settings.');
@@ -981,13 +1126,9 @@ el('steam-delay-form').addEventListener('submit', async event => {
   }
 });
 autoRefresh.addEventListener('click', () => {
-  autoRefreshNeedsDeadline = !autoRefreshAt;
-  saveAutoRefreshDeadline(autoRefreshNeedsDeadline ? Date.now() + autoRefreshInterval : 0);
-  autoRefreshRetryAt = 0;
-  renderWatchStatus();
-  if (autoRefreshAt) void sync();
+  void savePreferences({ autoRefreshEnabled: !autoRefreshAt });
 });
-el('auto-refresh-interval-form').addEventListener('submit', event => {
+el('auto-refresh-interval-form').addEventListener('submit', async event => {
   event.preventDefault();
   const interval = Math.round(autoRefreshMinutes.valueAsNumber * minuteMs);
   autoRefreshIntervalStatus.hidden = false;
@@ -995,36 +1136,33 @@ el('auto-refresh-interval-form').addEventListener('submit', event => {
     autoRefreshIntervalStatus.textContent = 'Enter a valid interval of at least 1 minute.';
     return;
   }
-  applyAutoRefreshInterval(interval);
-  try {
-    localStorage.setItem(autoRefreshIntervalPreference, String(interval));
-    autoRefreshIntervalStatus.textContent = 'Auto refresh interval saved.';
-  } catch {
-    autoRefreshIntervalStatus.textContent = 'Interval updated for this tab. Your browser couldn’t save it.';
-  }
-  if (autoRefreshAt) void sync();
-});
-window.addEventListener('storage', event => {
-  if (event.key !== autoRefreshIntervalPreference || event.storageArea !== localStorage) return;
-  const interval = Number(event.newValue);
-  applyAutoRefreshInterval(validAutoRefreshInterval(interval) ? interval : defaultAutoRefreshInterval);
   autoRefreshIntervalStatus.hidden = true;
-  if (autoRefreshAt) void sync();
+  if (await savePreferences({ autoRefreshIntervalMs: interval })) {
+    autoRefreshIntervalStatus.textContent = 'Auto refresh interval saved.';
+    autoRefreshIntervalStatus.hidden = false;
+  }
+});
+el('highlight-threshold-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const value = highlightThresholdInput.valueAsNumber;
+  if (!highlightThresholdInput.reportValidity() || !Number.isFinite(value) || value < 0) return;
+  highlightThresholdStatus.hidden = true;
+  if (await savePreferences({ highlightPercent: value })) {
+    highlightThresholdStatus.textContent = `Highlight threshold saved at ${value}%.`;
+    highlightThresholdStatus.hidden = false;
+  }
 });
 browserAlerts.addEventListener('click', async () => {
-  alertsEnabled = !alertsEnabled;
-  try { sessionStorage.setItem(browserAlertsPreference, String(alertsEnabled)); } catch {}
-  highlightWatch.reset();
-  notificationFailed = false;
-  if (state) reportHighlights();
-  renderWatchStatus();
-  if (alertsEnabled && globalThis.Notification?.permission === 'default') {
-    try { await Notification.requestPermission(); } catch { notificationFailed = true; }
+  const enable = !alertsEnabled;
+  const saved = savePreferences({ alertsEnabled: enable });
+  if (enable && globalThis.Notification?.permission === 'default') {
+    // Permission must be requested inside the click, before waiting for the disk write.
+    try { await Notification.requestPermission(); } catch { await saved; notificationFailed = true; }
     renderWatchStatus();
   }
 });
 document.addEventListener('visibilitychange', () => {
-  if ((autoRefreshAt || alertsEnabled) && document.visibilityState === 'visible') void sync();
+  if (document.visibilityState === 'visible') void sync();
 });
 el('search').addEventListener('input', render);
 el('view-options').addEventListener('click', event => {
@@ -1032,57 +1170,24 @@ el('view-options').addEventListener('click', event => {
   button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
 });
 highlightToggle.addEventListener('click', () => {
-  highlightingEnabled = !highlightingEnabled;
-  highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
-  try { sessionStorage.setItem(highlightingPreference, String(highlightingEnabled)); } catch {}
-  render();
+  void savePreferences({ highlightingEnabled: !highlightingEnabled });
 });
-function setHighlightedOnly(value) {
-  highlightedOnly = value;
-  highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
-  try { sessionStorage.setItem(highlightedOnlyPreference, String(highlightedOnly)); } catch {}
-}
 highlightedOnlyToggle.addEventListener('click', () => {
-  setHighlightedOnly(!highlightedOnly);
-  render();
+  void savePreferences({ highlightedOnly: !highlightedOnly });
 });
 el('clear-filters').addEventListener('click', () => {
   el('search').value = '';
-  setHighlightedOnly(false);
+  if (highlightedOnly) void savePreferences({ highlightedOnly: false });
   render();
   el('search').focus();
 });
 function chooseSort(column) {
-  ascending = sort === column ? !ascending : column === 'name';
-  sort = column;
-  render();
+  void savePreferences({ sortOrder: { column, ascending: sort === column ? !ascending : column === 'name' } });
 }
 for (const th of headings) th.querySelector('button').addEventListener('click', () => chooseSort(th.dataset.sort));
 sortColumn.addEventListener('change', () => chooseSort(sortColumn.value));
 sortDirection.addEventListener('click', () => chooseSort(sort));
-try {
-  const savedInterval = Number(localStorage.getItem(autoRefreshIntervalPreference));
-  if (validAutoRefreshInterval(savedInterval)) autoRefreshInterval = savedInterval;
-} catch {}
-autoRefreshMinutes.value = autoRefreshInterval / minuteMs;
-try {
-  highlightingEnabled = sessionStorage.getItem(highlightingPreference) !== 'false';
-  highlightedOnly = sessionStorage.getItem(highlightedOnlyPreference) === 'true';
-  const savedAutoRefresh = sessionStorage.getItem(autoRefreshPreference);
-  const deadline = Number(savedAutoRefresh);
-  if (savedAutoRefresh === 'true') {
-    autoRefreshNeedsDeadline = true;
-    autoRefreshAt = Date.now() + autoRefreshInterval;
-  } else if (Number.isSafeInteger(deadline) && deadline > 0) {
-    autoRefreshAt = deadline;
-  }
-  const savedAlerts = sessionStorage.getItem(browserAlertsPreference);
-  // The original toggle enabled both, so keep that setting on the first load.
-  alertsEnabled = savedAlerts === null ? autoRefreshAt !== 0 : savedAlerts === 'true';
-  if (savedAlerts === null) sessionStorage.setItem(browserAlertsPreference, String(alertsEnabled));
-} catch {}
-highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
-highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
+disablePreferenceControls(true);
 renderWatchStatus();
 showSettingsPage(location.hash === '#settings');
 sync();
