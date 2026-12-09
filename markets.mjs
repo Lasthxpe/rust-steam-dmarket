@@ -69,6 +69,19 @@ export function parseSteam(payload, now = new Date()) {
   return { ask, bid, currency, at: now.toISOString() };
 }
 
+async function waitForSharedWork(work, signal) {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([work, cancelled.promise]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 export async function steamFetch(url, options, waitForInventory) {
   const refreshSignal = options?.signal;
   // Reserve each request at dispatch, including the first one in a later refresh.
@@ -76,7 +89,7 @@ export async function steamFetch(url, options, waitForInventory) {
     refreshSignal?.throwIfAborted();
     const inventory = waitForInventory?.();
     if (inventory) {
-      await inventory;
+      await waitForSharedWork(inventory, refreshSignal);
       continue;
     }
     const now = performance.now();
@@ -134,7 +147,8 @@ async function steamOrderBook(name, waitForInventory, signal) {
 export async function steamQuote(name, waitForInventory, signal, listingQuote) {
   const quote = listingQuote ?? await steamOrderBook(name, waitForInventory, signal);
   if (quote.ask === null && quote.bid === null) return { ...quote, currency: 'USD' };
-  const { rate, date } = await usdRate(quote.currency).catch(() => {
+  const { rate, date } = await waitForSharedWork(usdRate(quote.currency), signal).catch(() => {
+    signal?.throwIfAborted();
     throw new MarketError(`The ${quote.currency} to USD conversion is unavailable.`);
   });
   return {
