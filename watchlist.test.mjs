@@ -15,6 +15,32 @@ async function fixture(t) {
   return join(directory, 'watchlist.json');
 }
 
+test('saved inventory sync reconciles holdings, preserves entries and survives restart', async t => {
+  const path = await fixture(t);
+  let store = await openWatchlist(path);
+  const old = await store.add({ name: 'Held', quantity: 5, entryPrice: 2.25 });
+  await store.add({ name: 'Manual', quantity: 4 });
+  const steamId = '76561198000000000';
+  const items = [{ name: 'Held', quantity: 3, tradeLocks: [{ quantity: 1, unlockAt: null }] },
+    { name: 'New', quantity: 2, tradeLocks: [] }];
+  const sync = (rows, unverifiedCount = 0) => store.syncInventory({ steamId, items: rows, unverifiedCount });
+  await sync(items);
+  store = await openWatchlist(path);
+  assert.equal(store.steamAccount(), steamId);
+  assert.equal((await sync(items)).updated, 0);
+  assert.equal(store.items().find(r => r.id === old.id).entryPrice, 2.25);
+  await sync([{ ...items[0], quantity: 1, lockCheckIncomplete: true }], 1);
+  assert.deepEqual(store.items().map(r => r.open), [3, 4, 2]);
+  await sync([items[1]]);
+  assert.deepEqual(store.items().map(r => r.open), [0, 4, 2]);
+  assert.equal(store.items()[0].tradeLocks, undefined);
+  await store.forgetAccount();
+  store = await openWatchlist(path);
+  assert.equal(store.steamAccount(), null);
+  assert.deepEqual(store.items().map(r => r.open), [0, 4, 2]);
+  assert.ok(store.items().every(row => !row.inventoryManaged));
+});
+
 test('watchlist starts empty, serializes saves, and survives restart', async t => {
   const path = await fixture(t);
   const store = await openWatchlist(path);

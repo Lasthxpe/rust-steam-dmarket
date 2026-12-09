@@ -9,6 +9,7 @@ import { steamInventory } from './steam-inventory.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
 import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
 import { createIconCache } from './icon-cache.mjs';
+import { createVolumeLookup } from './scmm-volume.mjs';
 import { localIconPath, steamIconUrl } from './steam-listing.mjs';
 
 const args = process.argv.slice(2);
@@ -30,6 +31,8 @@ const assets = new Map([
 ]);
 const steam = new Map();
 const getIcon = createIconCache();
+const salesVolume = createVolumeLookup('DMarket');
+const steamVolume = createVolumeLookup('SteamCommunityMarket');
 const iconRetryAt = new Map();
 const dmarket = new Map();
 const steamErrors = new Map();
@@ -38,14 +41,18 @@ const targets = createTargetTracker();
 let active = null;
 let startedAt = null;
 let completedAt = null;
+let stopped = false;
 let inventoryLookup = null;
+let inventoryRevision = 0;
 
 function marketError(error, fallback) {
   return error.name === 'Error' && 'status' in error ? error.message : fallback;
 }
 
 async function refreshDmarket(names, signal) {
-  for await (const { quotes, errors } of dmarketQuoteBatches(names, signal)) {
+  const queue = names.toSorted((left, right) =>
+    (dmarket.get(left)?.at ?? '').localeCompare(dmarket.get(right)?.at ?? ''));
+  for await (const { quotes, errors } of dmarketQuoteBatches(queue, signal)) {
     if (signal.aborted) return;
     const at = new Date().toISOString();
     for (const [name, quote] of quotes) {
@@ -114,6 +121,7 @@ async function refresh() {
   const progress = { total: names.length, completed: 0 };
   const job = { controller, progress };
   startedAt = new Date().toISOString();
+  stopped = false;
   active = job;
   try {
     const results = await Promise.allSettled([
@@ -123,6 +131,7 @@ async function refresh() {
     if (failure && !signal.aborted) throw failure.reason;
   } finally {
     if (active === job) {
+      stopped = signal.aborted;
       completedAt = new Date().toISOString();
       active = null;
     }
@@ -134,6 +143,7 @@ function resetRefresh() {
   active = null;
   startedAt = null;
   completedAt = null;
+  stopped = false;
   steam.clear();
   iconRetryAt.clear();
   steamErrors.clear();
@@ -153,8 +163,9 @@ function snapshot() {
         target: targets.quote(row, lockedQuantity) };
     }),
     steamRateLimited: steamRateLimited(),
-    startedAt, completedAt, active: active?.progress ?? null, targets: targets.status(),
+    startedAt, completedAt, stopped, active: active?.progress ?? null, targets: targets.status(),
     steamRequestIntervalMs: watchlist.steamRequestInterval(),
+    steamAccount: watchlist.steamAccount(),
     preferences: watchlist.preferences(),
   };
 }
@@ -187,6 +198,7 @@ async function updateWatchlist(request, response, id) {
   try {
     if (request.method === 'DELETE') {
       if (id === null) {
+        inventoryRevision++;
         await watchlist.reset();
         resetRefresh();
       } else {
@@ -213,6 +225,8 @@ async function updateSettings(request, response) {
     const [key] = keys;
     if (key === 'preferences' || key === 'initialPreferences') {
       const preferences = await watchlist.setPreferences(input[key], { onlyMissing: key === 'initialPreferences' });
+      if (!preferences.showSalesVolume) salesVolume.clear();
+      if (!preferences.showSteamVolume) steamVolume.clear();
       return json(response, 200, { preferences });
     }
     if (key !== 'steamRequestIntervalMs') throw new WatchlistError('Unknown dashboard setting.', 400);
@@ -228,11 +242,21 @@ async function updateSettings(request, response) {
 async function previewInventory(request, response) {
   try {
     const input = await readJson(request);
+    const syncing = request.url === '/api/watchlist/sync-inventory';
+    const revision = inventoryRevision;
+    const profile = syncing ? input?.profile ?? watchlist.steamAccount() : input?.profile;
+    if (syncing && !profile) return json(response, 400, { error: 'Save a Steam account first.' });
     if (inventoryLookup) return json(response, 409, { error: 'A Steam inventory lookup is already running.' });
-    const lookup = steamInventory(input?.profile).finally(() => { inventoryLookup = null; });
+    const lookup = steamInventory(profile).then(async inventory => {
+      if (!syncing) return inventory;
+      if (revision !== inventoryRevision) throw new WatchlistError('The watchlist changed. Refresh inventory again.', 409);
+      return watchlist.syncInventory(inventory);
+    }).finally(() => { inventoryLookup = null; });
     // A failed inventory lookup should still let price requests resume.
     inventoryLookup = lookup.catch(() => {});
-    const { items, unverifiedCount, rateLimited } = await lookup;
+    const result = await lookup;
+    if (syncing) return json(response, 200, result);
+    const { items, unverifiedCount, rateLimited } = result;
     const tracked = new Set(watchlist.items().map(row => row.name));
     return json(response, 200, {
       items: items.map(item => ({ ...item, iconPath: localIconPath(item.iconUrl), tracked: tracked.has(item.name) })),
@@ -280,13 +304,36 @@ const server = createServer(async (request, response) => {
   response.setHeader('Referrer-Policy', 'no-referrer');
   if (request.headers.host !== `${host}:${port}`) return json(response, 403, { error: 'Open the printed dashboard address.' });
   if (request.method === 'GET' && request.url === '/api/dashboard') return json(response, 200, snapshot());
+  if (request.method === 'GET' && request.url.startsWith('/api/sales-volume/')) {
+    const preferences = watchlist.preferences();
+    const url = new URL(request.url, origin);
+    const market = url.searchParams.get('market') ?? 'dmarket';
+    if (market !== 'steam' && market !== 'dmarket') return json(response, 400, { error: 'Unknown volume market.' });
+    const enabled = market === 'steam' ? preferences.showSteamVolume : preferences.showSalesVolume;
+    if (!enabled) return json(response, 403, { error: 'Sales volume is switched off.' });
+    const row = watchlist.items().find(item => item.id === url.pathname.slice('/api/sales-volume/'.length));
+    if (!row) return json(response, 404, { error: 'Skin is no longer tracked.' });
+    const period = preferences.salesVolumePeriod ?? '7d';
+    try {
+      return json(response, 200, { period, sales: await (market === 'steam' ? steamVolume : salesVolume).get(row.name, period) });
+    } catch {
+      return json(response, 502, { error: 'SCMM sales volume is unavailable.' });
+    }
+  }
   if (request.method === 'GET' && request.url.startsWith('/skin-icons/')) {
     return serveIcon(request.url.slice('/skin-icons/'.length), response);
   }
   if (request.method === 'PATCH' && request.url === '/api/settings') return updateSettings(request, response);
-  if (request.method === 'POST' && ['/api/steam-inventory', '/api/watchlist/import'].includes(request.url)) {
+  if (request.method === 'DELETE' && request.url === '/api/steam-account') {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Manage the account from the dashboard page.' });
+    inventoryRevision++;
+    try { await watchlist.forgetAccount(); }
+    catch { return json(response, 500, { error: 'Could not forget the saved account.' }); }
+    return json(response, 200, {});
+  }
+  if (request.method === 'POST' && ['/api/steam-inventory', '/api/watchlist/sync-inventory', '/api/watchlist/import'].includes(request.url)) {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Import inventory from the dashboard page.' });
-    return request.url === '/api/steam-inventory' ? previewInventory(request, response) : saveInventory(request, response);
+    return request.url === '/api/watchlist/import' ? saveInventory(request, response) : previewInventory(request, response);
   }
   if (request.method === 'PATCH' && request.url === '/api/watchlist/trade-locks') {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Update trade locks from the dashboard page.' });
@@ -297,6 +344,14 @@ const server = createServer(async (request, response) => {
   }
   const watchlistId = request.url?.match(/^\/api\/watchlist\/([\da-f-]{36})$/)?.[1];
   if (watchlistId && ['PATCH', 'DELETE'].includes(request.method)) return updateWatchlist(request, response, watchlistId);
+  if (request.method === 'DELETE' && request.url === '/api/refresh') {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Stop the refresh from the dashboard page.' });
+    if (active && request.headers['x-refresh-started-at'] === startedAt) {
+      active.progress.stopping = true;
+      active.controller.abort();
+    }
+    return json(response, 200, { stopping: Boolean(active?.progress.stopping) });
+  }
   if (request.method === 'POST' && request.url === '/api/refresh') {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Refresh from the dashboard page.' });
     if (active) return json(response, 409, { error: 'A refresh is already running.' });

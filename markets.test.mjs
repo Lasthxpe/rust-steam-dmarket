@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { dmarketQuoteBatches, parseDmarketTargets, parseSteam, setSteamRequestInterval, steamListingQuote, steamQuote } from './markets.mjs';
+import { dmarketQuoteBatches, parseDmarketTargets, parseSteam, setSteamRequestInterval, steamFetch, steamListingQuote, steamQuote } from './markets.mjs';
 import { planTargetSale } from './target-ladder.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
+
+test('stopping a price refresh while inventory is loading does not dispatch a Steam request', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected request'));
+  const inventory = Promise.withResolvers();
+  const controller = new AbortController();
+  const pending = steamFetch('https://example.invalid', { signal: controller.signal }, () => inventory.promise);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  inventory.resolve();
+  assert.equal(fetch.mock.callCount(), 0);
+});
 
 test('target ladder fills from highest price and excludes restricted quantities', () => {
   const level = (price, amount, advancedAmount = 0) => ({ price, amount, advancedAmount, attributes: [] });

@@ -10,6 +10,9 @@ export function isSteamRequestInterval(value) {
 const sortColumns = new Set(['name', 'ask', 'bid', 'dmarket', 'target', 'askSpread', 'usd', 'open', 'targetSale']);
 const isBoolean = value => typeof value === 'boolean';
 const preferenceChecks = {
+  showSalesVolume: isBoolean,
+  showSteamVolume: isBoolean,
+  salesVolumePeriod: value => value === '7d' || value === '30d',
   autoRefreshEnabled: isBoolean,
   autoRefreshIntervalMs: (value, referenceTime) => Number.isSafeInteger(value) && value >= 60_000 &&
     Number.isFinite(new Date(referenceTime + value).valueOf()),

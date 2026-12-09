@@ -141,7 +141,7 @@ test('an expired lock notice alone does not confirm a nonmarketable unit', async
 
 test('inventory distinguishes empty, private, failed and incomplete responses', async () => {
   assert.deepEqual(await steamInventory(id, async () => Response.json({ success: 1, total_inventory_count: 0 })),
-    { items: [], unverifiedCount: 0, rateLimited: false });
+    { items: [], unverifiedCount: 0, rateLimited: false, steamId: id });
   await assert.rejects(steamInventory(id, async () => { throw new MarketError('Forbidden', 403); }), /inventory public/);
   await assert.rejects(steamInventory(id, async () => { throw new MarketError('Steam rate limited', 429); }), { status: 429 });
   await assert.rejects(steamInventory(id, async () => page([], { more_items: 1, last_assetid: '1' })), /invalid inventory page cursor/);

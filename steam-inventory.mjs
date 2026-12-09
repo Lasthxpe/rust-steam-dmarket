@@ -219,7 +219,12 @@ export async function steamInventory(profile, request = steamFetch) {
       if (!numericId(asset?.assetid)) throw new MarketError('Steam returned an invalid inventory item identifier.', 502);
       assets.set(asset.assetid, asset);
     }
-    if (!page.more_items) return groupInventory(assets, descriptions, request);
+    if (!page.more_items) {
+      if (Number.isInteger(page.total_inventory_count) && page.total_inventory_count !== assets.size) {
+        throw new MarketError('The inventory changed or was incomplete. Load it again.', 502);
+      }
+      return { ...await groupInventory(assets, descriptions, request), steamId };
+    }
     const cursor = page.last_assetid;
     if (!numericId(cursor) || cursors.has(cursor)) throw new MarketError('Steam returned an invalid inventory page cursor.', 502);
     cursors.add(cursor);

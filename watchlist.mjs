@@ -95,13 +95,15 @@ async function readWatchlist(path) {
           ids.has(row.id) || names.has(item.name)) throw new Error('Invalid watchlist row');
       ids.add(row.id);
       names.add(item.name);
-      return withTradeLocks({ id: row.id, ...item, ...iconFields(row.iconUrl) }, validateTradeLocks(row.tradeLocks, item.open));
+      return withTradeLocks({ id: row.id, ...item, ...iconFields(row.iconUrl),
+        ...(row.inventoryManaged === true && { inventoryManaged: true }) }, validateTradeLocks(row.tradeLocks, item.open));
     });
     const steamRequestIntervalMs = data.steamRequestIntervalMs ?? DEFAULT_STEAM_REQUEST_INTERVAL_MS;
     if (!isSteamRequestInterval(steamRequestIntervalMs)) throw new Error('Invalid Steam request delay');
     // Check stored durations independently of today's date so valid watchlist files cannot age out.
     const preferences = validatedPreferences(data.preferences === undefined ? {} : data.preferences, 0);
-    return { rows: Object.freeze(rows), steamRequestIntervalMs, preferences };
+    if (data.steamAccount != null && !/^\d{17}$/.test(data.steamAccount)) throw new Error('Invalid saved Steam account');
+    return { rows: Object.freeze(rows), steamRequestIntervalMs, preferences, steamAccount: data.steamAccount ?? null };
   } catch (error) {
     if (error.code === 'ENOENT') {
       return { rows: Object.freeze([]), steamRequestIntervalMs: DEFAULT_STEAM_REQUEST_INTERVAL_MS, preferences: Object.freeze({}) };
@@ -162,7 +164,8 @@ export async function openWatchlist(path) {
         ? takeTradeLocks(activeTradeLocks(previous.tradeLocks).reverse(), fields.open).reverse()
         : [];
       const icon = previous?.name === fields.name ? iconFields(previous.iconUrl) : {};
-      const item = withTradeLocks({ id: id ?? randomUUID(), ...fields, ...icon }, locks);
+      const item = withTradeLocks({ id: id ?? randomUUID(), ...fields, ...icon,
+        ...(previous?.inventoryManaged && previous.name === fields.name && { inventoryManaged: true }) }, locks);
       const next = index < 0 ? [...current, item] : current.with(index, item);
       return [next, item];
     });
@@ -170,6 +173,38 @@ export async function openWatchlist(path) {
 
   return {
     items: () => data.rows,
+    steamAccount: () => data.steamAccount ?? null,
+    forgetAccount: () => commit(current => {
+      const rows = current.rows.map(({ inventoryManaged, ...row }) => Object.freeze(row));
+      return [{ ...current, steamAccount: null, rows: Object.freeze(rows) }];
+    }),
+    syncInventory: ({ steamId, items, unverifiedCount }) => commit(current => {
+      if (!/^\d{17}$/.test(steamId) || !Array.isArray(items)) throw new WatchlistError('Invalid Steam inventory.', 400);
+      const found = new Map(items.map(item => [item.name, item]));
+      let added = 0, updated = 0;
+      function synced(item, previous) {
+        const fields = validate({ name: item.name, quantity: item.quantity, entryPrice: previous?.entryPrice });
+        return withTradeLocks({ id: previous?.id ?? randomUUID(), ...fields, inventoryManaged: true,
+          ...iconFields(item.iconUrl ?? previous?.iconUrl) }, validateTradeLocks(item.tradeLocks, fields.open));
+      }
+      const rows = current.rows.map(row => {
+        const item = found.get(row.name);
+        found.delete(row.name);
+        if (item?.lockCheckIncomplete) return row;
+        if (!item && (!row.inventoryManaged || unverifiedCount || !row.open)) return row;
+        const next = synced(item ?? { name: row.name, quantity: 0 }, row);
+        if (!isDeepStrictEqual(row, next)) updated++;
+        return next;
+      });
+      for (const item of found.values()) {
+        if (item.lockCheckIncomplete) continue;
+        rows.push(synced(item));
+        added++;
+      }
+      const result = { added, updated, unverifiedCount, steamId };
+      if (!added && !updated && current.steamAccount === steamId) return [current, result];
+      return [{ ...current, steamAccount: steamId, rows: Object.freeze(rows) }, result];
+    }),
     preferences: () => data.preferences,
     setPreferences: (input, { onlyMissing = false } = {}) => {
       const changes = validatedPreferences(input);
