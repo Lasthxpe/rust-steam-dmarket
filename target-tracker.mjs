@@ -16,16 +16,20 @@ export function createTargetTracker() {
     issue = '';
   }
 
-  async function refresh(rows, signal) {
-    if (progress || Date.now() < cooldownUntil) return;
-    const queue = rows.filter(row => row.open > 0).map(row => row.name)
+  function orderedNames(rows) {
+    return rows.filter(row => row.open > 0).map(row => row.name)
       .sort((left, right) => (books.get(left)?.checkedAt ?? 0) - (books.get(right)?.checkedAt ?? 0));
+  }
+
+  async function refresh(rows, signal, queue = orderedNames(rows), checked = () => {}) {
+    if (progress || Date.now() < cooldownUntil) return;
     issue = '';
     const job = { completed: 0, total: queue.length };
     progress = job;
     try {
-      for (const [index, name] of queue.entries()) {
+      while (queue.length) {
         if (signal?.aborted || progress !== job) break;
+        const name = queue.shift();
         try {
           const book = await dmarketTargets(name, signal);
           if (signal?.aborted || progress !== job) break;
@@ -36,13 +40,14 @@ export function createTargetTracker() {
           if (error.status === 429) {
             cooldownUntil = Date.now() + 60_000;
             issue = 'DMarket rate limited target lookups. Wait a minute, then refresh prices.';
-            for (const pending of queue.slice(index)) errors.set(pending, 'Target ladder was rate limited.');
+            for (const pending of [name, ...queue]) errors.set(pending, 'Target ladder was rate limited.');
             break;
           }
           errors.set(name, 'status' in error ? error.message : 'DMarket returned an unreadable target ladder.');
         }
+        checked(name);
         job.completed += 1;
-        if (job.completed < queue.length) await delay(550, undefined, { signal });
+        if (queue.length) await delay(550, undefined, { signal });
       }
     } finally {
       if (progress === job) progress = null;
@@ -60,5 +65,5 @@ export function createTargetTracker() {
     };
   }
 
-  return { refresh, reset, quote, status: () => ({ progress, issue }) };
+  return { orderedNames, refresh, reset, quote, status: () => ({ progress, issue }) };
 }

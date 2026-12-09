@@ -82,8 +82,7 @@ async function waitForSharedWork(work, signal) {
   }
 }
 
-export async function steamFetch(url, options, waitForInventory) {
-  const refreshSignal = options?.signal;
+export async function waitForSteamSlot(waitForInventory, refreshSignal, reserve = false) {
   // Reserve each request at dispatch, including the first one in a later refresh.
   while (!steamRateLimited()) {
     refreshSignal?.throwIfAborted();
@@ -95,7 +94,7 @@ export async function steamFetch(url, options, waitForInventory) {
     const now = performance.now();
     const remaining = Math.ceil(steamRequestIntervalMs - (now - lastSteamRequestAt));
     if (remaining <= 0) {
-      lastSteamRequestAt = now;
+      if (reserve) lastSteamRequestAt = now;
       break;
     }
     const pacingSignal = intervalChange.signal;
@@ -109,6 +108,11 @@ export async function steamFetch(url, options, waitForInventory) {
   }
   refreshSignal?.throwIfAborted();
   if (steamRateLimited()) throw new MarketError('Steam is rate limiting requests. Try again in a few minutes.', 429);
+}
+
+export async function steamFetch(url, options, waitForInventory) {
+  await waitForSteamSlot(waitForInventory, options?.signal, true);
+  options?.signal?.throwIfAborted();
   try {
     return await marketFetch(url, 'Steam', options);
   } catch (error) {
@@ -192,9 +196,10 @@ async function readDmarketBatch(titles, signal) {
   return { quotes, errors };
 }
 
-export async function* dmarketQuoteBatches(names, signal) {
-  for (let from = 0; from < names.length; from += 50) {
-    const titles = names.slice(from, from + 50);
+export async function* dmarketQuoteBatches(names, signal, { consume = false } = {}) {
+  const queue = consume ? names : [...names];
+  while (queue.length) {
+    const titles = queue.splice(0, 50);
     try {
       const batch = await readDmarketBatch(titles, signal);
       signal?.throwIfAborted();
@@ -202,7 +207,7 @@ export async function* dmarketQuoteBatches(names, signal) {
     } catch (error) {
       signal?.throwIfAborted();
       const stop = [401, 403, 429].includes(error?.status);
-      const affected = stop ? names.slice(from) : titles;
+      const affected = stop ? titles.concat(queue.splice(0)) : titles;
       const reason = error instanceof MarketError ? error.message : 'DMarket returned an unreadable price response.';
       yield { quotes: new Map(), errors: new Map(affected.map(name => [name, reason])) };
       if (stop) return;

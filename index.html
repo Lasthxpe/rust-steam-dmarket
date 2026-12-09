@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101512">
   <title>Steam / DMarket Tracker</title>
   <link rel="icon" type="image/png" sizes="256x256" href="art/tracker-logo.png">
@@ -35,27 +34,24 @@
       </dl>
     <section class="comparison-workspace" id="watchlist" aria-labelledby="watchlist-heading" tabindex="-1">
       <aside class="filter-rail" aria-label="Watchlist filters" id="watchlist-tools" hidden>
-        <button type="button" id="view-options" class="secondary" aria-controls="view-options-panel" aria-expanded="false">Filters</button>
-        <div id="view-options-panel">
-          <div class="rail-title"><h2>Filters</h2><button id="reset-view" type="button" class="quiet">Reset</button></div>
-          <fieldset><legend>Steam ask · USD</legend><div class="range-fields">
-            <label>Min<input id="min-ask" type="number" min="0" step="any" placeholder="0.00"></label>
-            <label>Max<input id="max-ask" type="number" min="0" step="any" placeholder="Any"></label>
-          </div><small id="range-error" hidden role="status">Enter a valid price range.</small></fieldset>
-          <fieldset><legend>Highlights</legend>
-            <button id="toggle-highlighting" type="button" class="toggle" aria-pressed="true">Highlight qualifying skins</button>
-            <button id="highlighted-only" type="button" class="filter-button" aria-pressed="false">Highlighted only</button>
-          </fieldset>
-          <fieldset><legend>Sort results</legend><div class="rail-sort"><label class="sr-only" for="sort-column">Sort by</label>
-              <select id="sort-column">
-                <option value="name">Skin name</option><option value="ask">Steam ask</option><option value="bid">Steam bid</option>
-                <option value="dmarket">DMarket ask</option><option value="target">DMarket target</option>
-                <option value="askSpread">Ask spread</option>
-                <option value="usd">Entry / unit</option><option value="open">Open qty</option><option value="targetSale">DMarket instant sell</option>
-              </select>
-              <button id="sort-direction" type="button" class="quiet">A to Z</button>
-          </div></fieldset>
-        </div>
+        <div class="rail-title"><h2>Filters</h2><button id="reset-view" type="button" class="quiet">Reset</button></div>
+        <fieldset><legend>Steam ask · USD</legend><div class="range-fields">
+          <label>Min<input id="min-ask" type="number" min="0" step="any" placeholder="0.00"></label>
+          <label>Max<input id="max-ask" type="number" min="0" step="any" placeholder="Any"></label>
+        </div><small id="range-error" hidden role="status">Enter a valid price range.</small></fieldset>
+        <fieldset><legend>Highlights</legend>
+          <button id="toggle-highlighting" type="button" class="toggle" aria-pressed="true">Highlight qualifying skins</button>
+          <button id="highlighted-only" type="button" class="filter-button" aria-pressed="false">Highlighted only</button>
+        </fieldset>
+        <fieldset><legend>Sort results</legend><div class="rail-sort"><label class="sr-only" for="sort-column">Sort by</label>
+            <select id="sort-column">
+              <option value="name">Skin name</option><option value="ask">Steam ask</option><option value="bid">Steam bid</option>
+              <option value="dmarket">DMarket ask</option><option value="target">DMarket target</option>
+              <option value="askSpread">Ask spread</option>
+              <option value="usd">Entry / unit</option><option value="open">Open qty</option><option value="targetSale">DMarket instant sell</option>
+            </select>
+            <button id="sort-direction" type="button" class="quiet">A to Z</button>
+        </div></fieldset>
       </aside>
       <div class="comparison-results">
         <div class="results-head"><div class="watchlist-heading"><h1 id="watchlist-heading" tabindex="-1">Watchlist</h1><span class="count" id="visible-count"></span></div>
@@ -69,6 +65,12 @@
         <button type="button" id="refresh" class="quiet has-icon refresh-button" disabled>Refresh prices</button>
         <dl class="activity-metrics">
           <div><dt id="refresh-label">Price refresh</dt><dd id="status" role="status">Loading watchlist…</dd></div>
+          <div id="steam-refresh-progress" hidden>
+            <dt class="sr-only">Steam price refresh</dt>
+            <dd><span id="steam-refresh-count"></span> <small>max 15 req/min</small>
+              <progress id="steam-refresh-bar" aria-label="Steam price refresh" value="0" max="1"></progress>
+            </dd>
+          </div>
           <div><dt>Next auto refresh</dt><dd id="dashboard-refresh-status" role="status" hidden></dd></div>
           <div><dt>Inventory sync</dt><dd id="inventory-sync-status" role="status" hidden></dd></div>
         </dl>

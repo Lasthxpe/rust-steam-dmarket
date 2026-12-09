@@ -67,7 +67,9 @@ let highlightPercent = defaultHighlightPercent;
 const retrySkinIconAt = new Map();
 let sort = 'name';
 let ascending = true;
+const submittingSkinRefresh = new Set();
 let renderedRows = new Map();
+let heldSortValues = null;
 let state;
 let polling;
 let actionMessage = '';
@@ -156,8 +158,8 @@ function sortValue(row) {
 }
 
 function compare(a, b) {
-  const left = sortValue(a);
-  const right = sortValue(b);
+  const left = heldSortValues?.has(a.id) ? heldSortValues.get(a.id) : sortValue(a);
+  const right = heldSortValues?.has(b.id) ? heldSortValues.get(b.id) : sortValue(b);
   if (left == null) return right == null ? 0 : 1;
   if (right == null) return -1;
   const order = sort === 'name' ? collator.compare(left, right) : left - right;
@@ -182,10 +184,7 @@ function cell(tr, column, value, info) {
   const td = tr.insertCell();
   td.setAttribute('role', 'cell');
   td.dataset.column = column;
-  const label = document.createElement('span');
-  label.className = 'mobile-label';
-  label.textContent = columnLabels.get(column);
-  td.append(label, value ?? '—');
+  td.append(value ?? '—');
   if (value == null) td.className = 'missing';
   if (info) {
     td.title = info;
@@ -269,7 +268,7 @@ function targetSaleCell(tr, row) {
     tip.hidePopover?.();
     tip.hidden = true;
   }
-  td.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(); });
+  td.addEventListener('pointerenter', show);
   td.addEventListener('pointerleave', () => { if (!td.contains(document.activeElement)) hide(); });
   button.addEventListener('focus', show);
   button.addEventListener('click', show);
@@ -355,8 +354,6 @@ function volumeHover(link, row) {
   tip.append(heading, periodLabel, markets);
   link.setAttribute('aria-describedby', tip.id);
   wrapper.append(link, tip);
-  let touchTap = false;
-  let openSteamOnTap = false;
   let sequence = 0;
   function hide() {
     if (openQuoteCard?.tip === tip) openQuoteCard = null;
@@ -404,24 +401,33 @@ function volumeHover(link, row) {
     tip.showPopover?.();
     positionQuoteCard();
   }
-  wrapper.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') void show(); });
+  wrapper.addEventListener('pointerenter', show);
   wrapper.addEventListener('pointerleave', () => { if (!wrapper.contains(document.activeElement)) hide(); });
   link.addEventListener('focus', show);
-  link.addEventListener('pointerdown', event => {
-    touchTap = event.pointerType === 'touch';
-    openSteamOnTap = !tip.hidden;
-  });
-  link.addEventListener('click', event => {
-    if (touchTap && event.detail > 0 && !openSteamOnTap) {
-      event.preventDefault();
-      link.focus();
-      void show();
-    }
-    touchTap = false;
-  });
   wrapper.addEventListener('focusout', event => { if (!wrapper.contains(event.relatedTarget)) hide(); });
   wrapper.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
   return wrapper;
+}
+
+async function refreshSkin(row) {
+  if (submittingSkinRefresh.has(row.id) || row.skinCheck?.status === 'pending') return;
+  if (['ask', 'bid', 'dmarket', 'target', 'targetSale', 'askSpread'].includes(sort)) {
+    heldSortValues ??= new Map(state.rows.map(item => [item.id, sortValue(item)]));
+  }
+  submittingSkinRefresh.add(row.id);
+  actionMessage = '';
+  render();
+  try {
+    const response = await fetch(`/api/refresh/${encodeURIComponent(row.id)}`, { method: 'POST' });
+    if (!response.ok) throw new Error((await response.json()).error);
+    await syncPending;
+    await sync();
+  } catch (error) {
+    actionMessage = `Could not start refresh for ${row.name}. ${error.message || 'Try again.'}`;
+  } finally {
+    submittingSkinRefresh.delete(row.id);
+    render();
+  }
 }
 
 function priceRow(row) {
@@ -448,7 +454,23 @@ function priceRow(row) {
   edit.textContent = 'Edit';
   edit.setAttribute('aria-label', `Edit ${row.name}`);
   edit.addEventListener('click', () => openSkinDialog(row));
-  skin.append((showSalesVolume || showSteamVolume) ? volumeHover(a, row) : a, edit);
+  const actions = document.createElement('div');
+  actions.className = 'skin-actions';
+  const refresh = document.createElement('button');
+  refresh.type = 'button';
+  refresh.dataset.refreshSkin = row.id;
+  refresh.className = 'edit-skin refresh-skin';
+  const pending = submittingSkinRefresh.has(row.id) || row.skinCheck?.status === 'pending';
+  const status = pending ? 'pending' : row.skinCheck?.status;
+  refresh.dataset.status = status ?? '';
+  refresh.textContent = ({ pending: '…', done: '✓', error: '!' })[status] ?? '↻';
+  refresh.title = pending ? `Checking prices for ${row.name}`
+    : [`Refresh prices for ${row.name}`, row.skinCheck?.message].filter(Boolean).join(' · ');
+  refresh.setAttribute('aria-label', refresh.title);
+  refresh.setAttribute('aria-disabled', String(pending));
+  refresh.addEventListener('click', () => void refreshSkin(row));
+  actions.append(refresh, edit);
+  skin.append((showSalesVolume || showSteamVolume) ? volumeHover(a, row) : a, actions);
   name.append(skin);
   tr.append(name);
   const steamError = row.steamError;
@@ -458,9 +480,8 @@ function priceRow(row) {
   quoteCell(tr, 'dmarket', row.dmarket, 'ask', marketError, 'No DMarket listing returned');
   targetPriceCell(tr, row);
   const spread = askSpread(row);
-  const spreadCell = cell(tr, 'askSpread', spread === null ? null : signedPercent.format(spread),
+  cell(tr, 'askSpread', spread === null ? null : signedPercent.format(spread),
     spread === null ? 'Requires a current ask from both markets.' : 'DMarket ask compared with Steam ask');
-  spreadCell.classList.add('ask-spread');
   cell(tr, 'usd', row.entryPrice == null ? null : entryUsd.format(row.entryPrice), 'Entry price per unit');
   const quantity = cell(tr, 'open', counts.format(row.open));
   appendLock(quantity, row.lockedQuantity, row.open);
@@ -476,7 +497,7 @@ function renderRows(rows) {
   let next = tbody.firstElementChild;
   for (const row of rows) {
     // Polls update individual prices. Keep unchanged controls and thumbnails mounted.
-    const signature = JSON.stringify([row, highlightingEnabled, highlightPercent, state.dmarketError, showSalesVolume, showSteamVolume, salesVolumePeriod]);
+    const signature = JSON.stringify([row, submittingSkinRefresh.has(row.id), highlightingEnabled, highlightPercent, state.dmarketError, showSalesVolume, showSteamVolume, salesVolumePeriod]);
     let entry = renderedRows.get(row.id);
     if (entry?.signature !== signature) {
       const tr = priceRow(row);
@@ -495,9 +516,9 @@ function renderRows(rows) {
   }
   renderedRows = visible;
   if (hadFocus && document.activeElement !== focused) {
-    const { editSkin, skinLink, ladder } = focused.dataset;
-    const entry = visible.get(editSkin ?? skinLink ?? ladder);
-    const target = entry?.tr.querySelector(editSkin ? '.edit-skin' : ladder ? '.ladder-trigger' : '[data-skin-link]');
+    const { editSkin, refreshSkin, skinLink, ladder } = focused.dataset;
+    const entry = visible.get(editSkin ?? refreshSkin ?? skinLink ?? ladder);
+    const target = entry?.tr.querySelector(editSkin ? '[data-edit-skin]' : refreshSkin ? '[data-refresh-skin]' : ladder ? '.ladder-trigger' : '[data-skin-link]');
     (target ?? (state.rows.length ? el('search') : addSkinButton)).focus({ preventScroll: true });
   }
 }
@@ -516,8 +537,6 @@ function renderWatchlistView(visible, query, range) {
   const count = filtered && total ? `${counts.format(visible.length)} of ${counts.format(total)}` : counts.format(total);
   setText(el('visible-count'), `${count} ${total === 1 ? 'skin' : 'skins'}`);
   el('watchlist-tools').hidden = !total;
-  const filterCount = Number(highlightedOnly) + Number(range.active);
-  setText(el('view-options'), filterCount ? `Filters (${filterCount})` : 'Filters');
   el('range-error').hidden = !range.invalid;
   el('reset-view').disabled = !filtered || preferenceSaving;
   el('watchlist-empty').hidden = Boolean(total);
@@ -570,15 +589,23 @@ function render() {
   el('holdings').textContent = counts.format(positions.length);
   el('units').textContent = counts.format(units);
   el('cost').textContent = covered ? usd.format(cost) : '—';
-  el('cost').closest('.summary').classList.toggle('wide-numbers',
-    el('cost').textContent.length > 7 || counts.format(units).length > 6);
   el('coverage').textContent = covered < units ? `${counts.format(covered)} of ${counts.format(units)} units priced` : '';
   renderTargetStatus(positions);
-  const progress = state.active && (state.active.total
-    ? `Refreshing Steam · ${state.active.completed} / ${state.active.total} · up to 15 requests/min` : 'Preparing refresh…');
-  const lastRefresh = state.completedAt || state.startedAt;
-  setText(el('refresh-label'), progress || !lastRefresh ? 'Price refresh' : state.stopped ? 'Refresh stopped' : state.completedAt ? 'Last refresh' : 'Refresh started');
-  setText(el('status'), progress || (state.rows.length ? (lastRefresh ? activityTime(new Date(lastRefresh)) : 'Ready') : ''));
+  const progress = state.active;
+  const showProgress = progress?.total > 0;
+  el('steam-refresh-progress').hidden = !showProgress;
+  el('status').parentElement.hidden = showProgress;
+  if (showProgress) {
+    setText(el('steam-refresh-count'), `Steam ${progress.completed}/${progress.total}`);
+    const bar = el('steam-refresh-bar');
+    bar.max = progress.total;
+    bar.value = progress.completed;
+    bar.setAttribute('aria-valuetext', `${progress.completed} of ${progress.total} skins checked`);
+  } else {
+    const lastRefresh = state.completedAt || state.startedAt;
+    setText(el('refresh-label'), progress || !lastRefresh ? 'Price refresh' : state.stopped ? 'Refresh stopped' : state.completedAt ? 'Last refresh' : 'Refresh started');
+    setText(el('status'), progress ? 'Preparing refresh…' : state.rows.length ? (lastRefresh ? activityTime(new Date(lastRefresh)) : 'Ready') : '');
+  }
   accountMessage('watchlist-action', actionMessage);
   const failures = state.rows.filter(row => row.steamError).length;
   const dmarketFailures = state.rows.filter(dmarketError).length;
@@ -593,7 +620,7 @@ function render() {
   refreshButton.disabled = Boolean(stopping || refreshPending || (!state.active && !state.rows.length));
   refreshButton.hidden = !state.active && !state.rows.length;
   refreshButton.classList.toggle('stop-refresh', Boolean(state.active));
-  setButtonText(refreshButton, stopping ? 'Stopping…' : state.active ? 'Stop refresh' : 'Refresh prices');
+  setButtonText(refreshButton, stopping ? 'Stopping…' : state.active ? 'Stop refresh' : state.pausedAt ? 'Continue refresh' : 'Refresh prices');
   renderWatchlistView(visible, query, range);
   renderRows(visible.toSorted(compare));
 }
@@ -686,6 +713,7 @@ function applyPreferences(saved) {
   highlightedOnly = saved.highlightedOnly ?? false;
   highlightToggle.setAttribute('aria-pressed', String(highlightingEnabled));
   highlightedOnlyToggle.setAttribute('aria-pressed', String(highlightedOnly));
+  if (sort !== (saved.sortOrder?.column ?? 'name') || ascending !== (saved.sortOrder?.ascending ?? true)) heldSortValues = null;
   sort = saved.sortOrder?.column ?? 'name';
   ascending = saved.sortOrder?.ascending ?? true;
 }
@@ -755,7 +783,7 @@ function renderWatchStatus() {
   const timerMessage = !autoRefreshAt ? ''
     : state && state.completedAt === undefined ? 'Restart the dashboard server to use the updated auto refresh timer.'
     : state && !state.rows.length ? 'Waiting for your first skin.'
-    : refreshInProgress() ? 'After this refresh finishes'
+    : refreshInProgress() && !state?.active?.single ? 'After this refresh finishes'
     : autoRefreshNeedsDeadline ? 'Checking last refresh…'
     : Number.isNaN(nextDate.getTime()) ? 'Outside the supported calendar range.'
     : next <= Date.now() ? 'Auto refresh due' : '';
@@ -845,7 +873,9 @@ async function readDashboard() {
   try {
     const response = await fetch('/api/dashboard');
     if (!response.ok) throw new Error();
-    state = await response.json();
+    const snapshot = await response.json();
+    if (state?.startedAt !== snapshot.startedAt) heldSortValues = null;
+    state = snapshot;
     renderAccount();
     if (!state.preferences) {
       showPreferenceError('Restart the dashboard server to load your saved settings.');
@@ -875,6 +905,8 @@ async function readDashboard() {
     renderWatchStatus();
   } catch {
     setText(el('refresh-label'), 'Price refresh');
+    el('steam-refresh-progress').hidden = true;
+    el('status').parentElement.hidden = false;
     setText(el('status'), 'Dashboard server unavailable. Reopen it to continue.');
     if (savedSteamInterval === undefined) setText(steamDelayStatus, 'Could not load the saved delay. Retrying…');
     schedule(5000);
@@ -897,7 +929,9 @@ async function refreshPrices() {
   refreshButton.disabled = true;
   renderWatchStatus();
   try {
-    const response = await fetch('/api/refresh', { method: 'POST' });
+    const response = await fetch('/api/refresh', { method: 'POST',
+      headers: state?.pausedAt ? { 'X-Continue-Refresh': state.pausedAt } : {},
+    });
     if (!response.ok && response.status !== 409) throw new Error();
     autoRefreshRetryAt = 0;
   } catch {
@@ -1392,7 +1426,7 @@ async function stopRefresh() {
   try {
     const response = await fetch('/api/refresh', {
       method: 'DELETE',
-      headers: { 'X-Refresh-Started-At': state.startedAt },
+      headers: { 'X-Refresh-Started-At': state.active.runAt ?? state.startedAt },
     });
     if (!response.ok) throw new Error();
   } catch {
@@ -1527,10 +1561,6 @@ function selectSettingsSection(selected) {
 }
 for (const button of settingsSections) button.addEventListener('click', () => selectSettingsSection(button));
 selectSettingsSection(settingsSections[0]);
-el('view-options').addEventListener('click', event => {
-  const button = event.currentTarget;
-  button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
-});
 highlightToggle.addEventListener('click', () => {
   void savePreferences({ highlightingEnabled: !highlightingEnabled });
 });

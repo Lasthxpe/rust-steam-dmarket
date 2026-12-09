@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openWatchlist, WatchlistError } from './watchlist.mjs';
-import { dmarketQuoteBatches, MarketError, setSteamRequestInterval, steamListingQuote, steamQuote, steamRateLimited, steamUrl } from './markets.mjs';
+import { dmarketQuoteBatches, MarketError, setSteamRequestInterval, steamListingQuote, steamQuote, steamRateLimited, steamUrl, waitForSteamSlot } from './markets.mjs';
 import { steamInventory } from './steam-inventory.mjs';
 import { createTargetTracker } from './target-tracker.mjs';
 import { activeTradeLocks, lockedUnits } from './trade-locks.mjs';
@@ -39,6 +39,7 @@ const steamErrors = new Map();
 const dmarketErrors = new Map();
 const targets = createTargetTracker();
 let active = null;
+const pausedRuns = [];
 let startedAt = null;
 let completedAt = null;
 let stopped = false;
@@ -49,10 +50,8 @@ function marketError(error, fallback) {
   return error.name === 'Error' && 'status' in error ? error.message : fallback;
 }
 
-async function refreshDmarket(names, signal) {
-  const queue = names.toSorted((left, right) =>
-    (dmarket.get(left)?.at ?? '').localeCompare(dmarket.get(right)?.at ?? ''));
-  for await (const { quotes, errors } of dmarketQuoteBatches(queue, signal)) {
+async function refreshDmarket(queue, signal, checked) {
+  for await (const { quotes, errors } of dmarketQuoteBatches(queue, signal, { consume: true })) {
     if (signal.aborted) return;
     const at = new Date().toISOString();
     for (const [name, quote] of quotes) {
@@ -60,24 +59,29 @@ async function refreshDmarket(names, signal) {
       dmarketErrors.delete(name);
     }
     for (const [name, error] of errors) dmarketErrors.set(name, error);
+    for (const name of quotes.keys()) checked(name);
+    for (const name of errors.keys()) checked(name);
   }
 }
 
-async function refreshSteam(rows, signal, progress) {
+async function refreshSteam(queue, rowsByName, signal, checked) {
   const now = Date.now();
   for (const [name, retryAt] of iconRetryAt) {
     if (retryAt <= now) iconRetryAt.delete(name);
   }
-  const queue = rows.toSorted((left, right) =>
-    (steam.get(left.name)?.at ?? '').localeCompare(steam.get(right.name)?.at ?? ''));
   const waitForInventory = () => inventoryLookup;
-  for (const [index, row] of queue.entries()) {
-    const { name } = row;
-    if (signal.aborted) break;
-    if (steamRateLimited()) {
-      markSteamLimited(queue.slice(index));
+  while (queue.length) {
+    try {
+      // Choose the next skin after the pacing wait so a click during the wait counts.
+      await waitForSteamSlot(waitForInventory, signal);
+    } catch (error) {
+      if (signal.aborted) break;
+      if (error.status !== 429) throw error;
+      markSteamLimited(queue);
       break;
     }
+    const name = queue.shift();
+    const row = rowsByName.get(name);
     try {
       let listing;
       if (!row.iconUrl && !iconRetryAt.has(name)) {
@@ -99,46 +103,175 @@ async function refreshSteam(rows, signal, progress) {
     } catch (error) {
       if (signal.aborted) break;
       if (error.status === 429) {
-        markSteamLimited(queue.slice(index));
+        markSteamLimited([name, ...queue]);
         break;
       }
       steamErrors.set(name, marketError(error, 'Steam returned an unreadable response.'));
     }
-    progress.completed += 1;
+    checked(name);
+
   }
 }
 
 function markSteamLimited(rows) {
-  for (const row of rows) steamErrors.set(row.name, 'Steam rate limited this refresh.');
+  for (const name of rows) steamErrors.set(name, 'Steam rate limited this refresh.');
 }
 
-async function refresh() {
-  const rows = watchlist.items();
+const skinChecks = new Map();
+const queuedSkins = new Set();
+
+function prioritize(queue, name) {
+  const index = queue.indexOf(name);
+  if (index > 0) queue.unshift(...queue.splice(index, 1));
+}
+
+function finishSkin(row) {
+  const failed = [
+    steamErrors.has(row.name) && 'Steam',
+    dmarketErrors.has(row.name) && 'DMarket',
+    row.open > 0 && (targets.quote(row, 0).error || targets.status().issue) && 'DMarket ladder',
+  ].filter(Boolean);
+  skinChecks.set(row.id, { status: failed.length ? 'error' : 'done',
+    message: failed.length ? `Could not refresh: ${failed.join(', ')}` : 'Prices refreshed', at: Date.now() });
+}
+
+function requestSkin(row) {
+  if (active?.progress.stopping) return false;
+  if (skinChecks.get(row.id)?.status === 'pending') return true;
+  skinChecks.set(row.id, { status: 'pending', message: 'Waiting for price checks' });
+  if (active?.rows.get(row.name)?.id === row.id) {
+    active.requested.add(row.name);
+    for (const [source, queue] of Object.entries(active.queues)) {
+      if (source === 'ladder' && !row.open) continue;
+      if (active.remaining[source].has(row.name)) {
+        prioritize(queue, row.name);
+      } else {
+        active.remaining[source].add(row.name);
+        queue.unshift(row.name);
+      }
+    }
+    active.startWorkers();
+    return true;
+  }
+  queuedSkins.add(row.id);
+  if (!active) startQueuedSkins();
+  return true;
+}
+
+function startQueuedSkins() {
+  if (!queuedSkins.size) return;
+  const rows = watchlist.items().filter(row => queuedSkins.has(row.id));
+  queuedSkins.clear();
+  void refresh(rows).catch(error => console.error('Skin refresh failed:', error.message));
+}
+
+function unfinishedQueue(queue, remaining) {
+  // A worker removes its in-flight request from the queue before it finishes.
+  const waiting = new Set(queue);
+  return [...remaining].filter(name => !waiting.has(name)).concat(queue.filter(name => remaining.has(name)));
+}
+
+function resumeQueue(source, names, rows, checkpoint) {
+  const previous = checkpoint.rows;
+  const current = new Map(rows.map(row => [row.name, row]));
+  const eligible = new Set(names);
+  const sameRow = name => previous.has(name) && previous.get(name).id === current.get(name)?.id;
+  const pending = unfinishedQueue(checkpoint.queues[source], checkpoint.remaining[source]);
+  return pending.filter(name => eligible.has(name) && sameRow(name)).concat(names.filter(name =>
+    !sameRow(name) || (source === 'ladder' && !previous.get(name).open)));
+}
+
+async function refresh(selected, checkpoint) {
+  const rows = selected ?? watchlist.items();
   if (active || !rows.length) return;
   const names = rows.map(row => row.name);
+  const oldest = source => names.toSorted((left, right) =>
+    (source.get(left)?.at ?? '').localeCompare(source.get(right)?.at ?? ''));
+  const queues = { steam: oldest(steam), dmarket: oldest(dmarket), ladder: targets.orderedNames(rows) };
+  if (checkpoint) {
+    for (const source of Object.keys(queues)) queues[source] = resumeQueue(source, queues[source], rows, checkpoint);
+  }
+  const remaining = Object.fromEntries(Object.entries(queues).map(([source, queue]) => [source, new Set(queue)]));
+  const countedSteam = new Set(names.filter(name => !remaining.steam.has(name)));
   const controller = new AbortController();
   const { signal } = controller;
-  const progress = { total: names.length, completed: 0 };
-  const job = { controller, progress };
-  startedAt = new Date().toISOString();
-  stopped = false;
+  const progress = { total: names.length, completed: names.length - queues.steam.length, single: Boolean(selected), runAt: new Date().toISOString() };
+  const job = { controller, progress, queues, remaining, rows: new Map(rows.map(row => [row.name, row])),
+    requested: new Set(selected ? names : []) };
+  if (!selected) {
+    if (!checkpoint) startedAt = progress.runAt;
+    stopped = false;
+  }
   active = job;
+  function checked(source, name) {
+    remaining[source].delete(name);
+    for (const paused of pausedRuns) {
+      if (paused.rows.get(name)?.id === job.rows.get(name)?.id) paused.remaining[source].delete(name);
+    }
+    if (!signal.aborted && job.requested.has(name) && !Object.values(remaining).some(set => set.has(name))) {
+      finishSkin(job.rows.get(name));
+      job.requested.delete(name);
+    }
+  }
+  const workers = {
+    dmarket: done => refreshDmarket(queues.dmarket, signal, done),
+    steam: done => refreshSteam(queues.steam, job.rows, signal, name => {
+      countedSteam.add(name);
+      progress.completed = countedSteam.size;
+      done(name);
+    }),
+    ladder: done => targets.refresh(rows, signal, queues.ladder, done),
+  };
+  const running = new Map();
+  async function run(source) {
+    try {
+      await workers[source](name => checked(source, name));
+    } catch (error) {
+      if (!signal.aborted) {
+        const errors = source === 'steam' ? steamErrors : dmarketErrors;
+        for (const name of remaining[source]) errors.set(name, 'Price check failed.');
+        console.error('Price check failed:', error.message);
+      }
+    } finally {
+      if (!signal.aborted) {
+        queues[source].length = 0;
+        for (const name of remaining[source]) checked(source, name);
+      }
+      running.delete(source);
+    }
+  }
+  // A click may add fresh work for a market that has already drained its queue.
+  job.startWorkers = () => {
+    for (const source of Object.keys(workers)) {
+      if (queues[source].length && !running.has(source)) running.set(source, run(source));
+    }
+  };
   try {
-    const results = await Promise.allSettled([
-      refreshDmarket(names, signal), refreshSteam(rows, signal, progress), targets.refresh(rows, signal),
-    ]);
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure && !signal.aborted) throw failure.reason;
+    job.startWorkers();
+    while (running.size) await Promise.race(running.values());
   } finally {
     if (active === job) {
-      stopped = signal.aborted;
-      completedAt = new Date().toISOString();
+      if (!selected) {
+        stopped = signal.aborted;
+        completedAt = new Date().toISOString();
+      }
+      if (signal.aborted) {
+        if (Object.values(remaining).some(set => set.size)) pausedRuns.push(job);
+        for (const [id, check] of skinChecks) {
+          if (check.status === 'pending') skinChecks.set(id, { status: 'stopped', message: 'Refresh stopped', at: Date.now() });
+        }
+        queuedSkins.clear();
+      }
       active = null;
+      startQueuedSkins();
     }
   }
 }
 
 function resetRefresh() {
+  pausedRuns.length = 0;
+  queuedSkins.clear();
+  skinChecks.clear();
   active?.controller.abort();
   active = null;
   startedAt = null;
@@ -154,16 +287,19 @@ function resetRefresh() {
 
 function snapshot() {
   const now = Date.now();
+  for (const [id, check] of skinChecks) {
+    if (check.at && now - check.at >= 12_000) skinChecks.delete(id);
+  }
   return {
     rows: watchlist.items().map(({ tradeLocks, ...row }) => {
       const lockedQuantity = lockedUnits(activeTradeLocks(tradeLocks, now));
-      return { ...row, iconPath: localIconPath(row.iconUrl), lockedQuantity, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
+      return { ...row, skinCheck: skinChecks.get(row.id) ?? null, iconPath: localIconPath(row.iconUrl), lockedQuantity, steamUrl: steamUrl(row.name), steam: steam.get(row.name) ?? null,
         dmarket: dmarket.get(row.name) ?? null, steamError: steamErrors.get(row.name) ?? null,
         dmarketError: dmarketErrors.get(row.name) ?? null,
         target: targets.quote(row, lockedQuantity) };
     }),
     steamRateLimited: steamRateLimited(),
-    startedAt, completedAt, stopped, active: active?.progress ?? null, targets: targets.status(),
+    startedAt, completedAt, stopped, pausedAt: pausedRuns.at(-1)?.progress.runAt ?? null, active: active?.progress ?? null, targets: targets.status(),
     steamRequestIntervalMs: watchlist.steamRequestInterval(),
     steamAccount: watchlist.steamAccount(),
     preferences: watchlist.preferences(),
@@ -344,9 +480,17 @@ const server = createServer(async (request, response) => {
   }
   const watchlistId = request.url?.match(/^\/api\/watchlist\/([\da-f-]{36})$/)?.[1];
   if (watchlistId && ['PATCH', 'DELETE'].includes(request.method)) return updateWatchlist(request, response, watchlistId);
+  const skinRefresh = request.url.match(/^\/api\/refresh\/([\da-f-]{36})$/);
+  if (request.method === 'POST' && skinRefresh) {
+    if (request.headers.origin !== origin) return json(response, 403, { error: 'Refresh from the dashboard page.' });
+    const row = watchlist.items().find(item => item.id === skinRefresh[1]);
+    if (!row) return json(response, 404, { error: 'Skin is no longer tracked.' });
+    if (!requestSkin(row)) return json(response, 409, { error: 'Refresh is stopping. Try again shortly.' });
+    return json(response, 202, { accepted: true });
+  }
   if (request.method === 'DELETE' && request.url === '/api/refresh') {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Stop the refresh from the dashboard page.' });
-    if (active && request.headers['x-refresh-started-at'] === startedAt) {
+    if (active && request.headers['x-refresh-started-at'] === active.progress.runAt) {
       active.progress.stopping = true;
       active.controller.abort();
     }
@@ -355,7 +499,15 @@ const server = createServer(async (request, response) => {
   if (request.method === 'POST' && request.url === '/api/refresh') {
     if (request.headers.origin !== origin) return json(response, 403, { error: 'Refresh from the dashboard page.' });
     if (active) return json(response, 409, { error: 'A refresh is already running.' });
-    void refresh().catch(error => { console.error('Refresh failed:', error.message); });
+    const checkpoint = pausedRuns.at(-1);
+    if ((request.headers['x-continue-refresh'] ?? null) !== (checkpoint?.progress.runAt ?? null)) {
+      return json(response, 409, { error: 'Refresh state changed. Reload the current status.' });
+    }
+    pausedRuns.pop();
+    const selected = checkpoint?.progress.single
+      ? watchlist.items().filter(row => checkpoint.rows.get(row.name)?.id === row.id)
+      : undefined;
+    void refresh(selected, checkpoint).catch(error => { console.error('Refresh failed:', error.message); });
     return json(response, 202, snapshot());
   }
   const asset = assets.get(request.url);
