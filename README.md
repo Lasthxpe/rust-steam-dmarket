@@ -9,7 +9,7 @@ The tool is in active development. The end goal is to build a tracker that compa
 ## Features
 
 - Shows SCM's best ask and bid, and DMarket's best ask and bid (target). Prices are shown in USD.
-- Optionally compares Steam and DMarket sales recorded by [SCMM](https://rust.scmm.app). Enable either or both markets under **Settings → Watchlist → Sales volume** and choose 7 or 30 days. Both markets count through the day before yesterday (UTC), allowing an extra day for reporting. Missing daily counts are shown as partial coverage. Hover over a skin name or icon, focus the name with your keyboard, or tap the skin on a touchscreen. A second tap opens Steam. Daily counts are fetched on demand and cached per skin and market. Volume lookups do not use the Steam price request queue.
+- Optionally compares Steam and DMarket sales recorded by [SCMM](https://rust.scmm.app). Enable either or both markets under **Settings → Watchlist → Sales volume** and choose 7 or 30 days. Both markets count through the day before yesterday (UTC), allowing an extra day for reporting. Missing daily counts are shown as partial coverage. Hover over a skin name or icon, or focus the name with your keyboard to see its sales volume. Click the name to open Steam. Daily counts are fetched on demand and cached per skin and market. Volume lookups do not use the Steam price request queue.
 - Shows the ask spread for each skin. A $10 Steam ask and an $8 DMarket ask give a spread of −20%. Click **Ask spread** to sort the watchlist.
 - Lets you keep a personal watchlist of skins and optionally add your entry price and the quantity you hold.
 - Lets you load a public Steam Rust inventory, adjust quantities, and add skins individually or in bulk.
@@ -28,7 +28,7 @@ npm start
 
 Open [http://127.0.0.1:4180](http://127.0.0.1:4180/) in your browser. On Windows, you can also double-click **Start Dashboard.cmd**.
 
-Click **Add skin**, enter the exact name from SCM, then click **Refresh prices**. During a price update, **Stop refresh** cancels the remaining checks and keeps quotes already received. If auto refresh is on, its next interval starts when the refresh stops. Use **Edit** on a skin's row to update or remove it.
+Click **Add skin**, enter the exact name from SCM, then click **Refresh prices**. During a price update, **Stop refresh** pauses the current run. Click **Continue refresh** to finish the remaining Steam, DMarket, and target ladder checks. The server remembers the pause if you reload the page. If auto refresh is on, its next interval starts when the refresh stops. Click **↻** beside **Edit** to refresh one skin. During a full refresh, this moves its pending checks to the front of each market’s queue. Steam still uses your configured request delay. Use **Edit** on a skin's row to update or remove it.
 
 Click a column heading to sort the watchlist. On smaller screens each skin has its own price card. Open **Filters** to change the order or show only qualifying skins. The **Price guide** explains asks, bids, highlights and the instant-sell estimate.
 
